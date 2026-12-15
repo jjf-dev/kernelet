@@ -35,6 +35,7 @@
 # Endovisor
 
 - [Endovisor interfaces](endovisor/README.md)
+- [Completion windows](endovisor/completion-windows.md)
 
 # runkl
 
