@@ -135,17 +135,43 @@ A [completion window](../endovisor/completion-windows.md) gives Linux that choic
 
 **What if the carrier is spinning?** If the holder is running on another CPU, the waiter may soon acquire the lock and finish. If the holder is off CPU, more spinning can delay competing work and spend the sandbox's budget. With two 50 µs grants available, two waiters could consume both before the holder needs one. Under the window policy, entering the existing `vcpu_on_spin` service ends an active grant and can help a descheduled sibling run. Returning early still consumes the full reservation.
 
-**How does this compare with virtual machines?** KVM can tell the guest that a vCPU has been preempted so waiters can adapt. Work on lock-holder preemption by Uhlig and colleagues and on enlightened critical sections by Kashyap and colleagues also describes how guests can signal useful work before a switch. Kernelet uses two signals that apply across guest operations, the guard count and the interval from interrupt redirection through upcall completion.
-
 **Why return early?** Suppose the outermost guard drops 12 µs into a 50 µs window. Keeping the remaining 38 µs could delay a Linux task and let the carrier take a new lock just before expiry. Returning the window lets Linux reconsider its pending request. One guard can span several locks, so this handoff can come later than the unlock that freed a waiter. If an upcall and a guard overlap, the same window covers both until the last one ends or the host revokes it. Linux can suspend and resume the carrier on its existing stack.
 
 **Why enforce two limits?** The [threat model](../introduction/threat-model.md) allows the kernel proper to take a lock and loop forever in safe Rust. Even a correct vOSTD would never reach the release check. The host therefore needs its own deadline. A deadline alone would let four vCPUs each defer scheduling by 50 µs in the same millisecond. One budget shared by the sandbox bounds the sum even if the sandbox adds vCPUs. Linux's CPU controller accounts for CPU time, but a group can respect its share and still delay a competing task repeatedly as it wakes.
 
 **Why can urgent work still get through?** Linux can skip sending a remote reschedule interrupt when it sees `need_resched` already set. A window deliberately leaves that flag set. The prototype publishes the active window under the run queue lock so that a CPU waking a higher scheduling class can still send the interrupt.
 
+## Related work and design rationale
+
+Suppose A holds a lock and B spins on it. While A runs, a few more microseconds may let it unlock. Once A loses its CPU, extending B's time cannot make A run. If B is next in a strict queue, preempting B can also stall everyone behind it after A unlocks. These three cases call for different decisions.
+
+### Can the holder finish before a switch?
+
+In *Towards Scalable Multiprocessor Virtual Machines* (VM 2004, §3), Uhlig et al. let the guest mark a critical section **before** attempting the lock. On a pending preemption the hypervisor sets a flag and allows a bounded delay. On release the guest yields if the flag is set. The hypervisor can force a switch and reduce future CPU time if the guest fails to yield. Their alternative infers safe points from user mode and idle execution. A Kernelet carrier can spend a long time in guest kernel code without holding any lock. The guard gives a narrower hint, with the same ambiguity between trying and holding.
+
+In *Scaling Guest OS Critical Sections with eCS* (USENIX ATC 2018, §§3–5), Kashyap et al. include interrupt handlers and read-side critical sections as well as locks. The guest tracks sections that can survive a guest task switch separately, saving and restoring their count with the task. The hypervisor can give a marked vCPU an extra turn, then compensate other tasks locally. Kernelet can cover guards and redirected interrupts with vCPU state alone. Extending that scheme to a sleeping mutex holder would risk giving its replacement the extra time.
+
+Local compensation deals with CPU share. It cannot undo a wakeup delay already paid on another CPU. With eight independent CPUs, one 50 µs grant per CPU could authorize 400 µs of aggregate delay at once. The [sandbox budget](../endovisor/completion-windows.md#budget-per-sandbox) bounds this sum at the cost of cross-CPU coordination. A separate decision on each CPU still determines whether a particular Linux wakeup can wait.
+
+The Linux 7.0-rc7 documentation for restartable sequences describes how a user thread can request a slice extension. The kernel distinguishes a request from an actual grant, enforces a timer and revokes the grant on system call entry. Linux resumes a carrier in guest kernel code without returning to user space. Kernelet needs the analogous checks at interrupt return and host service entry. Merely cancelling the timer on service entry can leave a pending reschedule unattended.
+
+### What can a waiter do after a switch?
+
+eCS also sends information in the other direction. A guest can use physical CPU load to decide whether to keep spinning. KVM exposes a preempted-vCPU indication through `MSR_KVM_STEAL_TIME` and tries a directed yield through `kvm_vcpu_on_spin` when it observes spinning. In *APLE: Addressing Lock Holder Preemption Problem with High Efficiency*, Shan et al. adjust how long to spin by weighing wasted spinning against unnecessary vCPU switches. In Kernelet a short wait can end before a host call would return. A prolonged wait can justify the existing `vcpu_on_spin` call. The threshold for making that call need not determine when a waiter stops qualifying for extra CPU time.
+
+In *Preemptable Ticket Spinlocks* (VEE 2013), Ouyang and Lange allow a waiter to acquire out of ticket order after a timeout related to its position. This addresses a different stall. If B is the designated successor and gets preempted, C cannot use a free lock. Kernelet's ordinary spin lock has no designated successor. C can already win the next compare-and-exchange. B can still suffer starvation, so aggregate throughput alone can hide a regression.
+
+### Which work merits a delay?
+
+Consider a window of length *W* and a holder with *R* of uninterrupted work left. In a simple model with no other interruptions, if *R ≤ W*, the lock can become available one host scheduling delay earlier at a cost of about *R* to the competing host task. If *R > W*, the competitor waits *W* and the holder can still lose the CPU with the lock held. A random preemption is more likely to land in a long section than in a short one. For example, 99 sections of 1 µs and one of 100 µs put 100 of 199 busy microseconds in the long section. For a preemption uniformly distributed over those 199 µs, a 10 µs window suffices throughout the 99 short sections and only in the last 10 µs of the long one. The chance of finishing is about 55%.
+
+For section lengths *Lᵢ* under that sampling assumption, the fraction that can finish is *Σ min(Lᵢ, W) / Σ Lᵢ*. Linux wakeups can be correlated with guest work, so that sampling assumption needs checking. A useful trace samples the time remaining **when Linux wants the CPU**, including unsuccessful grants. Measuring only successful early returns would omit every section cut short by the timer. Sizing it from the 99th percentile of complete sections would hide this effect.
+
+The budget introduces a second choice. Suppose two 50 µs grants remain and seven waiters and one holder all face preemption in a random order. If all eight qualify, the holder gets one of the two grants with probability 2/8. Limiting waiters to the first grant leaves room for the holder in this example. The guarantee disappears as soon as a second holder or an interrupt competes for the same budget. A waiter may also acquire before its grant ends. The [experiments below](#what-if-every-worker-can-become-the-holder) compare these policies without assuming random order.
+
 ## Completion window measurements
 
-The experiments compare three policies on the same instrumented Linux 6.16 kernel under QEMU/KVM with `preempt=full`. All three use Kernelet `f2f3f76` with independent guest and host scheduling. The measurements isolate the effect of changing window policy. They do not measure the cost of adding the Linux hook itself.
+The first experiments compare three policies on the same instrumented Linux 6.16 kernel under QEMU/KVM with `preempt=full`. All three use Kernelet `f2f3f76` with independent guest and host scheduling. The measurements isolate the effect of changing window policy. They do not measure the cost of adding the Linux hook itself.
 
 | Policy | When the prototype can grant a window | Where it checks for early return |
 |---|---|---|
@@ -155,7 +181,7 @@ The experiments compare three policies on the same instrumented Linux 6.16 kerne
 
 Each grant reserves 50 µs from a shared budget of 100 µs per sandbox per fixed millisecond. Each carrier is pinned to its own Linux CPU. The competitors run in a sibling CPU cgroup with the same weight and no quota. Separate VMs ran on disjoint host CPU sets. The tests rotated policy order across boots.
 
-The tables report the median of the per-boot percentiles. Counts sum all boots for a configuration. Each policy ran in three independent boots per workload, except for the nine-boot tests marked below. The experimental patches, drivers and logs are separate from this checkout and unpublished. The base revision identifies the starting code only.
+The first set of tables reports the median of the per-boot percentiles. Counts in that set sum all boots for a configuration. Each policy ran in three independent boots per workload, except for the nine-boot tests marked below. The experimental patches, drivers and logs are separate from this checkout and unpublished. The base revision identifies the starting code only.
 
 ### How long does a second guest thread wait for a spin lock?
 
@@ -232,6 +258,51 @@ Each boot matched 512 callbacks to 512 host observations. Both intervals start a
 | 200 µs | Linux task back in user space, P50 | 1.80 µs | 53.39 µs | 53.51 µs |
 
 With 20 µs of work, Generic lets the callback finish sooner at a median cost of about 22 µs to the Linux task. With 200 µs of work the task pays about 52 µs and guest P99 barely changes. These results depend on the deliberately aligned wakeup and the competitor's runtime. The host median gives no assurance about worst-case latency.
+
+### What if every worker can become the holder?
+
+The round barrier in the first experiment makes the designated holder wait for the slowest contender. In a second experiment each pinned worker independently takes the same lock, increments a shared counter, does a fixed amount of work under the lock, releases it and works for 20 µs outside it. After one common start, no worker waits for a round to begin. Any worker can acquire twice in succession.
+
+The workers start operations for 250 ms. We count increments that reach the point just before unlock within that interval. Wait time runs from the first attempt to just after acquisition, including operations that finish after the cutoff. Hold time runs from that timestamp to just before unlock. Each cell below is the median of ten boots. Each workload rotates policy order and uses the same guest binary even with admission disabled. This experiment isolates policy choices, so it cannot measure the cost of adding the instrumentation.
+
+**Does reserving the last grant help?** Each of eight CPUs has a periodic Linux competitor as above. Each holder does 20 µs of work. The test marks a waiter from a failed `try_lock` until the following `lock` returns. Only guard-based admission consults this mark. A redirected IRQ can still qualify. The mark belongs to this single-lock experiment and costs an extra acquisition attempt on contention.
+
+| Guard admission | Increments/s | Wait P99 | Hold P99 |
+|---|---:|---:|---:|
+| Disabled | 38,972 | 1,391 µs | 221 µs |
+| Generic, 50 µs | 39,362 | 1,263 µs | 221 µs |
+| Generic, 25 µs | 39,686 | 1,391 µs | 221 µs |
+| Waiters may use only the first 50 µs grant | 43,370 | 1,068 µs | 213 µs |
+| Skip marked waiters, 50 µs | 45,952 | 1,056 µs | 23 µs |
+
+Halving the window doubled the number of possible grants but left holders exposed. Skipping marked waiters reduced the median number of operations with measured off-CPU time during the holder's work from 221 to 45.5 per boot compared with Generic at 50 µs. The host also saw longer delays in this experiment. The periodic task's P99 lateness went from 57 µs with windows disabled to 1,044 µs with waiters skipped.
+
+**Should Linux defer a wakeup?** A separate comparison takes two additional precautions in the filtered policies. When a host service retires a grant, it checks for a pending reschedule at a legal scheduling point. Linux also refreshes its run queue clock on the next scheduling decision. Linux can skip a clock read after a wakeup (`RQCF_REQ_SKIP` in Linux 6.16) because it expects to schedule immediately. A window separates those two events. These precautions preserve the intended handoff and accounting. The comparison with Generic changes several things together.
+
+The filtered policies below skip marked waiters for guard-based admission. *Tick only* additionally requires the scheduler tick to have raised the pending request. A subsequent wakeup check cancels that permission. All policies retain the same 100 µs sandbox limit per fixed millisecond. Four 25 µs grants fit in that budget. The host column measures lateness relative to the scheduled wake time of each periodic Linux task, pooled across CPUs within a boot. Missed periods are skipped. This includes ordinary Linux and VM scheduling delays.
+
+| Eight workers, 20 µs under lock | Periodic, increments/s | Periodic, wait P99 | Host wakes ≥1 ms late | Continuous, increments/s | Continuous, wait P99 |
+|---|---:|---:|---:|---:|---:|
+| Disabled | 38,800 | 1,378 µs | 1.07% | 24,516 | 4,435 µs |
+| Generic, 50 µs | 39,438 | 1,342 µs | 2.29% | 35,432 | 4,106 µs |
+| Filtered, 50 µs | 45,114 | 1,025 µs | 0.78% | 45,740 | 3,644 µs |
+| Filtered, 25 µs | 47,770 | 931 µs | 0.97% | 45,950 | 3,069 µs |
+| Filtered, 25 µs, tick only | 38,716 | 1,462 µs | 0.92% | 43,178 | 4,029 µs |
+
+Under continuous competition the tick often asks a carrier to give way. Under periodic competition a wakeup usually gets there first. Restricting admission to the tick reduced the median grant count from 411.5 to 1.5 per boot under periodic load. The host's P99 lateness varied widely. It ranged from 56 µs to 3.40 ms with admission disabled and from 75 µs to 2.96 ms with filtered 25 µs grants. These measurements cannot establish a host latency bound.
+
+**How far does the result generalize?** With eight periodic competitors and 5 µs under the lock, filtered 25 µs grants brought wait P99 from 348 to 210 µs. At 50 µs of locked work, waiter P99 was 2.32 ms disabled, 2.53 ms with filtered 25 µs grants and 1.80 ms with filtered 50 µs grants. At 200 µs it was 17.85, 19.74 and 15.64 ms respectively, with large variation. Even at 20 µs, the least productive worker's median share of completions fell from 8.81% disabled to 8.21% with filtered 25 µs grants. Faster aggregate progress need not benefit every waiter.
+
+## Choosing a scheduling policy
+
+A guest guard identifies where a delay might help. Linux can distinguish a tick from a wakeup at the point where it asks for the CPU. By interrupt return, `need_resched` alone has lost that distinction. The endovisor knows how much delay the sandbox can still impose. Keeping these decisions separate lets each side decline an extension without changing lock correctness.
+
+1. **Let Linux decide which requests may wait.** For a host that protects wakeups, start with tick-driven requests. This still helps continuously competing carriers. Allowing ordinary fair wakeups to wait buys more short-lock completions at the risk of delaying interactive work. In the tick-only experiment Linux records the transition to a pending request under the run queue lock, invalidates it on a wakeup check and clears it on scheduling, even if the same task wins again. A remote wakeup must be able to interrupt a running grant. An IRQ inside the guest never overrides that decision.
+2. **Spend the budget on work that can finish.** The most promising refinement for short locks is to suppress new guard-only grants while vOSTD knows it is waiting for a lock. Publish this hint on the contended path and clear it on acquisition or abandonment. Keep IRQ eligibility independent. A task can hold A while waiting for B, and an IRQ can interrupt either state. Preserve the outer wait across nesting. A single unconditional clear on the inner return would lose it. These requirements go beyond the benchmark marker.
+3. **Help an absent holder separately.** If a task holding lock A spins on lock B whose holder is off CPU, extending the spinning task cannot release B. Use the existing rate-limited yield as a fallback. An exact directed yield would require a stable owner identity and a check that the target remains runnable. The ordinary lock records only a Boolean. Whether better targeting justifies changing that representation remains open.
+4. **Keep the limit independent of the hints.** A guest can hold a real guard forever. The host timer, one grant per switch-in and the aggregate reservation must still apply when the hint is wrong. A short return releases the CPU. It cannot authorize repeated grants to the same carrier.
+
+For the measured 5–20 µs sections, a filtered 25 µs window is a useful starting point when the host accepts some wakeup delay. A fixed 25 µs default for every workload would ignore the 50 µs result. A host can apply these stricter admission rules within the [endovisor contract](../endovisor/completion-windows.md). The filtered experiments do not validate nested locking, IRQ latency under shared budget pressure or a production implementation of the waiter hint.
 
 <div class="recap">
 
