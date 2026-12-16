@@ -3,7 +3,7 @@
 - Status: Under review
 - Author(s): Jianfeng Jiang
 - Discussion: [PR #69](https://github.com/TongmingLAIC/kernelet/pull/69)
-- Affected chapters: [Tasks and virtual CPUs](../tasks-and-virtual-cpus.md), [Virtual interrupts](../virtual-interrupts.md), [Sharing a processor politely](../sharing-a-processor-politely.md), [The kernelet ABI](../the-kernelet-abi.md)
+- Affected chapters: [Tasks and virtual CPUs](../tasks-and-virtual-cpus.md), [Virtual interrupts](../virtual-interrupts.md), [Sharing a processor politely](../sharing-a-processor-politely.md), [The kernelet ABI](../the-kernelet-abi.md), [Endovisor interfaces](../../endovisor/README.md), [vOSTD API](../../vostd/README.md)
 - Implementation or experiments: [Implementation PR #76](https://github.com/TongmingLAIC/kernelet/pull/76) and [four layouts on Linux 6.16 after PR #71](#validation-and-evidence)
 
 ## Summary
@@ -48,6 +48,10 @@ value = load_u32(base + 128 + 24)
 The 128 bytes skip the embedded record. The cell is 152 bytes from the base, regardless of how much host data precedes `vrec`. Reading the cell needs no Linux task lookup, vCPU ID or additional pointer to the template.
 
 This change covers static copyable cells declared with `cpu_local_cell!`. The design keeps dynamically constructed cells and `cpu_local!` objects in arrays, including those that support `get_on_cpu(id)`. A remote CPU raising a virtual interrupt still updates the target vCPU record's atomic `pending` field. It never follows its own GS pointer to find the target.
+
+`cpu_local_cell!` now declares a `StaticCpuLocalCell<T>`. Its `load` and `store` methods take `&'static self` because vOSTD uses the static template's address to compute the cell offset. Each access resolves the current carrier's copy separately.
+
+For example, if `COUNTER` holds a `u64`, callers can still write `COUNTER.load()`. A helper that reads the counter through `&COUNTER` must change its parameter type from `&CpuLocalCell<u64>` to `&'static StaticCpuLocalCell<u64>`. Dynamically constructed cells keep the type `CpuLocalCell<T>`.
 
 ### What changes on a switch?
 
@@ -120,7 +124,7 @@ The arrows show the route to one value. The number in parentheses counts **depen
 | 1. Array | GS → `task_struct` → `klet_carrier.hooks` → embedded `vrec.vcpu_id` → `slots[id]` (2 plus one index read) | GS → `task_struct` → `klet_carrier.hooks` → embedded `vrec.preempt_info` (2) |
 | 2. Linux task | GS → `task_struct` → `klet_carrier.hooks` → embedded `vrec` + cell offset (2) | Same route to `vrec` + field offset (2) |
 | 3. One GS pointer | GS → `vrec` + cell offset (1) | GS → `vrec` + field offset (1) |
-| 4. GS window | 0.226 | 1.132 |
+| 4. GS window | GS + window offset + cell offset (0) | GS + window offset + `preempt_info` offset (0) |
 
 ## Implementation and integration
 
@@ -131,6 +135,11 @@ Kernelet image ABI 11 replaces the three lookup offsets of ABI 10 with `BootArgs
 The image entry table supplies the template bounds through two relative relocations. The linker emits a four-byte alignment value immediately after the template. The loader checks that the interval and trailer lie in writable, file-backed data, that the start is page aligned, that the size is at most 1 MiB and that the alignment is a power of two no larger than one page. Registration rejects a version mismatch with `EPROTO` and invalid template metadata with `ENOEXEC`.
 
 The allocator aligns the tail to at least 64 bytes. When the template requires stricter alignment, padding goes **before the carrier**, preserving the distance from the record to the cells. The endovisor rounds the request up to a multiple of the alignment, uses `kzalloc` up to one page and `vzalloc` for larger requests, and frees the original pointer with `kvfree`. Carrier creation can precede image mapping. Each vCPU copies its template once at bootstrap, after relocation and before entering guest code.
+
+Rebuild the endovisor and guest image together when moving to ABI 11. On acceptance, update both component specifications.
+
+- **Endovisor interfaces** will specify the image metadata, `BootArgs.gs_vrec`, record layout, version compatibility and registration errors. Test registration against an ABI 11 endovisor. An ABI 10 image should yield `EPROTO`. An ABI 11 image with invalid template bounds should yield `ENOEXEC`.
+- **vOSTD API** will specify the static cell signatures and the guard required by `CpuLocal::get_with`. Check that both `COUNTER.load()` and the updated helper compile, and that Rust rejects a borrow that outlives its `DisabledLocalIrqGuard`.
 
 ## Validation and evidence
 
