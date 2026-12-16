@@ -155,6 +155,20 @@ Each cell operation starts without a guard. Each guard measurement includes acqu
 
 The empty loop also took 0.226 ns. Independent iterations can overlap, so a result at that floor does not establish the latency of a dependent load. The guard columns include the work each implementation performs. In particular, the array uses two locked updates of `MASK_STATE`. Layouts 2 and 3 check the IRQ depth before incrementing it, update a local word and reuse the record within each operation. The window prototype uses a different control path. These columns cannot isolate the cost of a pointer read. The window’s preemption timings ranged from 0.453 to 0.567 ns across boots, which includes the single-pointer median.
 
+### How close is a guard pair to Linux?
+
+We ran the fixed-offset prototype and two builds of [PR #76](https://github.com/TongmingLAIC/kernelet/pull/76) alongside a Linux 6.16 kernel module. In each boot, the module timed Linux's own operations in task context before the carrier ran the guest benchmark. The task could be preempted but stayed on one CPU. Interrupts were enabled at the start of each batch. We rotated the three images over seven boots each, using the same seven rounds of 200,000 iterations per boot. Values are **nanoseconds per disable/restore pair**.
+
+| Single-pointer build | vOSTD preemption | Linux preemption | vOSTD virtual IRQ | Linux IRQ off/on | Linux IRQ save/restore |
+|---|---:|---:|---:|---:|---:|
+| Fixed-offset PoC | 0.466 | 0.453 | 1.233 | 3.624 | 3.697 |
+| Four-layout build (`df2dcbe91`) | 0.523 | 0.453 | 1.019 | 3.641 | 3.692 |
+| Ordinary inline hints (`b0c199536`) | 0.523 | 0.453 | 1.018 | 3.640 | 3.694 |
+
+Linux's `preempt_disable()` and `preempt_enable()` update the current CPU's count directly through GS. Enabling preemption also checks whether Linux should schedule. The prototype took about 3% longer than Linux. The current implementation took 0.070 ns longer per pair (about 15%). These tight loops measure throughput. Linux provides a reference for direct per-CPU access, and the exact cost depends on the processor and kernel build.
+
+Linux's `local_irq_disable()` and `local_irq_enable()` execute `cli` and `sti` when the caller knows interrupts were enabled. The `local_irq_save()` and `local_irq_restore()` pair also saves and tests the previous interrupt flag. Both control the Linux CPU's hardware interrupt flag as seen under KVM. vOSTD updates a word that controls delivery to one vCPU. Linux can still interrupt the carrier, so the Linux IRQ timings serve only as a scale reference.
+
 ### What does a run-time GS offset cost?
 
 When acquiring a preemption guard, vOSTD reads the GS displacement once. Zero means that the boot CPU has yet to publish it. Otherwise the same value selects the GS slot. The processor adds the field offset as part of the instruction that changes the count. Release repeats this lookup, so the guard stores no address.
