@@ -25,7 +25,6 @@
  * (klet_leave_space).
  */
 
-#include <linux/anon_inodes.h>
 #include <linux/delay.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -34,8 +33,10 @@
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/module.h>
+#include <linux/mount.h>
 #include <linux/pfn.h>
 #include <linux/pgtable.h>
+#include <linux/pseudo_fs.h>
 #include <linux/sched.h>
 #include <linux/sched/coredump.h>
 #include <linux/sched/mm.h>
@@ -57,7 +58,7 @@
  * The patch exports flush_tlb_mm_range(), but asm/tlbflush.h declares it only
  * #ifndef MODULE: Linux hides its TLB internals from modules on purpose, so the
  * export alone does not make it callable. The prototype is repeated here,
- * exactly as arch/x86/include/asm/tlbflush.h has it in v6.12.
+ * exactly as arch/x86/include/asm/tlbflush.h has it in v6.16.
  */
 extern void flush_tlb_mm_range(struct mm_struct *mm, unsigned long start,
 			       unsigned long end, unsigned int stride_shift,
@@ -167,7 +168,7 @@ static vm_fault_t klet_space_fault(struct vm_fault *vmf)
 /*
  * A write to a present, read-only entry of a VM_SHARED area. Without this op
  * wp_pfn_shared() would make the entry writable on Linux's own authority;
- * VM_FAULT_NOPAGE stops it (mm/memory.c, wp_pfn_shared, v6.12).
+ * VM_FAULT_NOPAGE stops it (mm/memory.c, wp_pfn_shared, v6.16).
  */
 static vm_fault_t klet_space_pfn_mkwrite(struct vm_fault *vmf)
 {
@@ -207,6 +208,60 @@ static const struct file_operations klet_space_fops = {
 	.mmap = klet_space_mmap,
 	.llseek = noop_llseek,
 };
+
+// This private mount backs tenant address spaces, including executable text.
+// Linux 6.16 forbids executable mappings on `anon_inodefs`.
+// Keep the per-inode LSM hook and normal `mmap` checks on this mount.
+static struct vfsmount *klet_space_mnt;
+
+static int klet_space_fs_context(struct fs_context *fc)
+{
+	if (!init_pseudo(fc, 0x4b4c4554)) /* "KLET" */
+		return -ENOMEM;
+	fc->s_iflags |= SB_I_NODEV;
+	return 0;
+}
+
+static struct file_system_type klet_space_fs = {
+	.name = "kernelet-space",
+	.init_fs_context = klet_space_fs_context,
+	.kill_sb = kill_anon_super,
+};
+
+int klet_space_fs_init(void)
+{
+	klet_space_mnt = kern_mount(&klet_space_fs);
+	return PTR_ERR_OR_ZERO(klet_space_mnt);
+}
+
+void klet_space_fs_exit(void)
+{
+	kern_unmount(klet_space_mnt);
+}
+
+static struct file *klet_space_file(struct klet_space *sp)
+{
+	const char *name = "[kernelet-space]";
+	struct inode *inode;
+	struct file *file;
+
+	inode = anon_inode_make_secure_inode(klet_space_mnt->mnt_sb, name,
+					     NULL);
+	if (IS_ERR(inode))
+		return ERR_CAST(inode);
+
+	// `alloc_file_pseudo()` consumes both references on success.
+	__module_get(THIS_MODULE);
+	file = alloc_file_pseudo(inode, klet_space_mnt, name, O_RDWR,
+				 &klet_space_fops);
+	if (IS_ERR(file)) {
+		iput(inode);
+		module_put(THIS_MODULE);
+		return file;
+	}
+	file->private_data = sp;
+	return file;
+}
 
 /*
  * Makes the area in @sp's mm. vm_mmap() works on current->mm only, so the
@@ -302,7 +357,7 @@ static pmd_t *klet_space_pmd(struct mm_struct *mm, unsigned long va)
  * table that already exists, under that table's PTE lock.
  *
  * pte_offset_map_lock() is what the design names, but __pte_offset_map_lock()
- * is not exported to modules in v6.12, and follow_pfnmap_start(), which is,
+ * is not exported to modules in v6.16, and follow_pfnmap_start(), which is,
  * "must not be used to modify PTE content". apply_to_page_range() is exported
  * and, in its create variant, calls @fn for every slot (the v6.12 bug of the
  * apply_to_existing_page_range() loop is on the !create path only); with the
@@ -391,11 +446,10 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 	 * shared anonymous inode, and every space's area would then sit in one
 	 * i_mmap tree, which every rmap walk over any of them would traverse.
 	 */
-	file = anon_inode_create_getfile("[kernelet-space]", &klet_space_fops,
-					 sp, O_RDWR, NULL);
+	file = klet_space_file(sp);
 	if (IS_ERR(file)) {
 		/* An LSM may refuse it (security_inode_init_security_anon). */
-		pr_err("kernelet: vm_create: anon_inode_create_getfile() refused: %ld\n",
+		pr_err("kernelet: vm_create: cannot create space file: %ld\n",
 		       PTR_ERR(file));
 		mmput(mm);
 		mutex_unlock(&inst->spaces_lock);
@@ -866,6 +920,13 @@ s64 klet_do_vm_flush(struct klet_carrier *c, u64 id, u64 va, u64 len)
 {
 	struct klet_space *sp;
 
+	// No guest upcall can change this carrier's selection inside a service.
+	// Its Linux `mm` may still reflect the last `user_run`.
+	if (id == KLET_SPACE_CURRENT) {
+		id = READ_ONCE(c->vrec.space);
+		if (!id)
+			return 0;
+	}
 	sp = klet_space_get(c->inst, id);
 	if (!sp)
 		return -KLET_INVALID;

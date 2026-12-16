@@ -2,14 +2,10 @@
 /*
  * Module init and exit; the device, /dev/endovisor, and its system operations
  * (the kinds: KLET_KIND_REGISTER, KLET_KIND_LIST, KLET_KIND_UNREGISTER;
- * KLET_CREATE is sandbox.c's); the carrier lifeline; the four host offsets the
- * kernelet needs in order to find its own vCPU record and Linux's preemption
- * count without a call; and the binary-format handler that turns a process
- * executing an exec descriptor into the carrier of its virtual CPU, with every
- * signal it can ignore ignored.
+ * KLET_CREATE is sandbox.c's), the carrier lifeline, the offsets for vCPU
+ * lookup and the binary-format handler for carrier tasks.
  *
- * Also here: the module parameters (klet_mirror; klet_test_hooks and
- * klet_test_sleep_ms, the test hook; klet_watch is in watch.c), the refusal
+ * Also here are the memory test hooks, the refusal
  * to load on a kernel that emulates the vsyscall page, and the counters
  * printed at unload, the totals of every sandbox, which end with "endovisor
  * unloaded" and which the tests read: the watch timer's ticks and upcalls,
@@ -69,17 +65,6 @@ struct klet_inst *klet_sandboxes[KLET_MAX_SANDBOXES];
 static struct linux_binfmt klet_format;
 
 /*
- * Whether the kernelet mirrors its guard depth into Linux's per-processor
- * preemption count. On is the design; off is the control for the experiment that
- * shows what it buys.
- */
-bool klet_mirror = true;
-module_param(klet_mirror, bool, 0444);
-MODULE_PARM_DESC(
-	klet_mirror,
-	"mirror the kernelet's guard depth into Linux's preemption count (default on)");
-
-/*
  * The test hook, off by default and no part of the design. With
  * klet_test_hooks=1, a vm_map whose protection carries KLET_PROT_TEST_SLEEP
  * sleeps klet_test_sleep_ms in Linux, standing in for direct reclaim inside a
@@ -134,7 +119,7 @@ struct file *klet_lifeline_create(struct klet_carrier *c)
 }
 
 /* ------------------------------------------------------------------ */
-/* The four host offsets vOSTD needs without a service call           */
+/* The three host offsets vOSTD needs without a service call           */
 /* ------------------------------------------------------------------ */
 
 /*
@@ -142,24 +127,21 @@ struct file *klet_lifeline_create(struct klet_carrier *c)
  * service call. What vOSTD does instead is two dependent loads: the host's
  * per-processor current-task pointer through `gs:`, the hooks pointer inside that
  * task, and then the vCPU record, which is embedded in the carrier record the hooks
- * belong to. The mirror is a third: one `inc`/`dec` of the host's preemption count
- * through `gs:`.
+ * belong to.
  *
- * The `gs:`-relative offsets are derived at run time from the segment base rather
+ * The gs offset is derived at run time from the segment base rather
  * than from the linkage value of the per-cpu symbol, and then checked: a wrong
  * offset here would have the kernelet reading and writing arbitrary host memory, so
  * the sandbox does not start if the check fails.
  */
 int klet_publish_host_offsets(struct klet_inst *inst)
 {
-	unsigned long gsbase, hot, off_cur, off_pc;
+	unsigned long gsbase, off_cur;
 	struct task_struct *seen;
 
 	preempt_disable();
 	rdmsrl(MSR_GS_BASE, gsbase);
-	hot = (unsigned long)this_cpu_ptr(&pcpu_hot);
-	off_cur = hot - gsbase + offsetof(struct pcpu_hot, current_task);
-	off_pc = hot - gsbase + offsetof(struct pcpu_hot, preempt_count);
+	off_cur = (unsigned long)this_cpu_ptr(&current_task) - gsbase;
 	seen = *(struct task_struct **)(gsbase + off_cur);
 	preempt_enable();
 
@@ -170,15 +152,13 @@ int klet_publish_host_offsets(struct klet_inst *inst)
 	}
 
 	inst->boot.gs_current_task = off_cur;
-	inst->boot.gs_preempt_count = off_pc;
 	inst->boot.task_hooks_off = offsetof(struct task_struct, carrier_hooks);
 	inst->boot.hooks_vrec_off = offsetof(struct klet_carrier, vrec) -
 				    offsetof(struct klet_carrier, hooks);
 
-	pr_info("kernelet: sandbox %d: host offsets: gs:current %#llx, gs:preempt_count %#llx, task->carrier_hooks +%llu, hooks->vrec +%llu\n",
+	pr_info("kernelet: sandbox %d: host offsets: gs:current %#llx, task->carrier_hooks +%llu, hooks->vrec +%llu\n",
 		inst->slot, inst->boot.gs_current_task,
-		inst->boot.gs_preempt_count, inst->boot.task_hooks_off,
-		inst->boot.hooks_vrec_off);
+		inst->boot.task_hooks_off, inst->boot.hooks_vrec_off);
 	return 0;
 }
 
@@ -608,6 +588,12 @@ static int __init klet_init(void)
 	if (!klet_wq)
 		return -ENOMEM;
 
+	err = klet_space_fs_init();
+	if (err) {
+		destroy_workqueue(klet_wq);
+		return err;
+	}
+
 	klet_evict_init();
 	klet_watch_init();
 	klet_sched_init();
@@ -618,14 +604,14 @@ static int __init klet_init(void)
 		klet_sched_exit();
 		klet_watch_exit();
 		klet_evict_exit();
+		klet_space_fs_exit();
 		destroy_workqueue(klet_wq);
 		return err;
 	}
 
-	pr_info("kernelet: endovisor loaded: /dev/endovisor, API %d, image ABI %llu, watch %s, mirror %s, fpu area %llu B, tsc %u kHz%s\n",
-		KLET_API_VERSION, KLET_ABI_VERSION, klet_watch ? "on" : "off",
-		klet_mirror ? "on" : "off", klet_fpu_area_size(), tsc_khz,
-		klet_test_hooks ? ", TEST HOOK on" : "");
+	pr_info("kernelet: endovisor loaded: /dev/endovisor, API %d, image ABI %llu, fpu area %llu B, tsc %u kHz%s\n",
+		KLET_API_VERSION, KLET_ABI_VERSION, klet_fpu_area_size(),
+		tsc_khz, klet_test_hooks ? ", TEST HOOK on" : "");
 	return 0;
 }
 
@@ -641,6 +627,7 @@ static void __exit klet_exit(void)
 	klet_watch_exit();
 	klet_evict_exit();
 	klet_sched_exit();
+	klet_space_fs_exit();
 
 	for (i = 0; i < KLET_MAX_SANDBOXES; i++)
 		if (klet_sandboxes[i])
@@ -655,36 +642,19 @@ static void __exit klet_exit(void)
 	if (atomic_read(&t->sweeps))
 		pr_info("kernelet: eviction: %d sweep(s), %d eviction(s)\n",
 			atomic_read(&t->sweeps), atomic_read(&t->n.evictions));
-	{
-		int n = min(atomic_read(&t->forced_recorded),
-			    KLET_FORCED_RECORDS);
-
-		for (i = 0; i < n; i++) {
-			struct klet_forced_rec *r = &t->forced_rec[i];
-
-			pr_info("kernelet: forced yield of vcpu %d (pid %d) on cpu %d at ip %#lx, guards %u, irq_off %u\n",
-				r->vcpu, r->pid, r->cpu, r->ip, r->guards,
-				r->irq_off);
-		}
-	}
-	pr_info("kernelet: watch timer: %d tick(s), %d upcall(s), %d voluntary yield(s)\n",
+	pr_info("kernelet: watch timer: %d tick(s), %d upcall(s), %d host reschedule(s) via stub\n",
 		atomic_read(&t->n.ticks), atomic_read(&t->n.virqs),
-		atomic_read(&t->n.yields));
-	pr_info("kernelet: kicks: %d IPI(s), %d requested firing(s): %d delivered an upcall, %d found user mode or a service, %d a critical section\n",
+		atomic_read(&t->n.stub_rescheds));
+	pr_info("kernelet: kicks: %d IPI(s), %d requested firing(s): %d delivered an upcall, %d found user mode or a service, %d masked virtual interrupts\n",
 		atomic_read(&t->n.kick_ipis), atomic_read(&t->n.watch_fires),
 		atomic_read(&t->n.fires_redirected),
 		atomic_read(&t->n.fires_elsewhere),
 		atomic_read(&t->n.fires_masked));
-	pr_info("kernelet: STATS sandboxes=%d deferrals=%d longest_defer_us=%d longest_tick_gap_us=%d forced_yields=%d bad_preempt=%d on_spin=%d yield_to=%d mm_switch=%d fpu_swap=%d fpu_reject=%d mirror_fault=%d stolen_ms=%d kstacks=%d\n",
-		atomic_read(&t->sandboxes), atomic_read(&t->n.deferrals),
-		atomic_read(&t->longest_defer_us),
-		atomic_read(&t->longest_tick_gap_us),
-		atomic_read(&t->n.forced_yields),
-		atomic_read(&t->n.bad_preempt), atomic_read(&t->n.on_spins),
+	pr_info("kernelet: STATS sandboxes=%d on_spin=%d yield_to=%d mm_switch=%d fpu_swap=%d fpu_reject=%d stolen_ms=%d kstacks=%d\n",
+		atomic_read(&t->sandboxes), atomic_read(&t->n.on_spins),
 		atomic_read(&t->n.yield_tos), atomic_read(&t->n.mm_switches),
 		atomic_read(&t->n.fpu_swaps), atomic_read(&t->n.fpu_rejects),
-		atomic_read(&t->n.mirror_faults), atomic_read(&t->n.stolen_ms),
-		atomic_read(&t->kstack_total));
+		atomic_read(&t->n.stolen_ms), atomic_read(&t->kstack_total));
 	{
 		struct klet_mem_stats *m = &t->mem;
 

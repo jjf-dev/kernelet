@@ -17,7 +17,7 @@ build check render serve clean:
 # Out-of-tree modules are built with `make module DIR=<dir>` and staged for
 # the next `make initramfs` with `make stage-module DIR=<dir>`.
 
-LINUX_VERSION ?= 6.12
+LINUX_VERSION ?= $(strip $(file <linux/version))
 RUNKL_COMMANDS := build-runkl-image create-manager stop-manager create-runkl start-runkl run-runkl inspect-runkl rm-runkl
 BUILD         ?= $(CURDIR)/.build
 LINUX_DIR     ?= $(BUILD)/linux-$(LINUX_VERSION)
@@ -38,8 +38,25 @@ USER_TIMEOUT := $(TIMEOUT)
 endif
 # $(call boot_timeout,<the test's own>): the command line's, or the test's.
 boot_timeout = $(or $(USER_TIMEOUT),$(1))
-KERNEL_CMDLINE ?= console=ttyS0 panic=-1
 
+BENCHMARK_LINUX_IMAGE ?= /opt/linux_binary_cache/vmlinuz
+BENCHMARK_LINUX_FRAGMENT := $(BUILD)/benchmark-linux.config.fragment
+ifneq ($(filter-out none,$(BENCHMARK)),)
+# Both collectors pass this CPU to all three VMs. Ice Lake has no AMX,
+# and vOSTD needs four-level paging and a stable TSC.
+ifndef QEMU_CPU
+ASTER_QEMU_CPU := Icelake-Server,-pcid,+x2apic,-la57,+invtsc
+endif
+ASTER_QEMU_MACHINE := q35,kernel-irqchip=split
+ASTER_HOST_CPUS := $(or $(SMP),1)
+ASTER_HOST_MEMORY ?= 8G
+# The outer Linux kernel shares the VM's RAM with the preallocated grant.
+ASTER_MEMORY_MIB ?= 4096
+# Match the comparator's boot options. The guest has no IBT landing pads.
+KERNEL_CMDLINE ?= console=ttyS0 panic=-1 ibt=off mitigations=off hugepages=0 transparent_hugepage=never
+FRAGMENT ?= $(BENCHMARK_LINUX_FRAGMENT)
+endif
+KERNEL_CMDLINE ?= console=ttyS0 panic=-1
 FRAGMENT  ?= $(CURDIR)/linux/config.fragment
 CONFIG    := $(LINUX_DIR)/.config
 BZIMAGE   := $(LINUX_DIR)/arch/x86/boot/bzImage
@@ -85,6 +102,8 @@ endif
 KLET_RUSTFLAGS := -C relocation-model=pic -C code-model=small \
                   -C no-redzone=y -C panic=$(KLET_PANIC) -C force-unwind-tables=yes
 ifeq ($(KLET_KERNEL),asterinas)
+# Match the x86_64 memory-copy optimization enabled by OSDK.
+KLET_RUSTFLAGS += -C target-feature=+ermsb
 # The guest component registry matches workspace-relative package directories.
 KLET_RUSTFLAGS += --remap-path-prefix=$(abspath ..)/kernel=kernel
 endif
@@ -169,7 +188,7 @@ $(PATCH_STAMP): $(PATCH) $(LINUX_DIR)/Makefile
 
 # --- kernel -------------------------------------------------------------
 
-# A clean checkout has no .build/linux-6.12: fetch the tarball, unpack it and
+# For a clean checkout, fetch the Linux tarball, unpack it and
 # throw the tarball away; `patch` then applies it. The df guard runs only
 # before the download and before the first build of the tree, the two steps
 # that take the disk (about 1.8 GB between them); once the kernel is built, a
@@ -177,8 +196,6 @@ $(PATCH_STAMP): $(PATCH) $(LINUX_DIR)/Makefile
 LINUX_TARBALL := linux-$(LINUX_VERSION).tar.xz
 LINUX_MIRROR  ?= https://cdn.kernel.org/pub/linux/kernel/v6.x
 LINUX_URL     := $(LINUX_MIRROR)/$(LINUX_TARBALL)
-BENCHMARK_LINUX_DIR := $(BUILD)/linux-benchmark-$(LINUX_VERSION)
-BENCHMARK_LINUX_FRAGMENT := $(BUILD)/benchmark-linux.config.fragment
 MIN_FREE_GB   ?= 6
 
 .PHONY: df-guard
@@ -189,7 +206,7 @@ df-guard:
 	 test "$$free" -ge "$(MIN_FREE_GB)" || \
 	   { echo "refusing to continue with less than $(MIN_FREE_GB) GiB free"; exit 1; }
 
-$(LINUX_DIR)/Makefile $(BENCHMARK_LINUX_DIR)/Makefile:
+$(LINUX_DIR)/Makefile:
 	$(SUITE_MAKE) --no-print-directory df-guard
 	@mkdir -p "$(@D)"
 	@set -e; \
@@ -215,10 +232,14 @@ $(LINUX_DIR)/.kernelet-config-request: force-linux-config-check | $(LINUX_DIR)/M
 	@sha256sum "$(FRAGMENT)" | cut -d ' ' -f 1 > "$@.new"; \
 	 if cmp -s "$@.new" "$@"; then rm "$@.new"; else mv "$@.new" "$@"; fi
 
-# tinyconfig, then the fragment, then let olddefconfig settle the rest.
+# Benchmark builds use the complete configuration from the Asterinas comparator.
 $(CONFIG): $(LINUX_DIR)/.kernelet-config-request $(PATCH_STAMP)
+ifeq ($(abspath $(FRAGMENT)),$(abspath $(BENCHMARK_LINUX_FRAGMENT)))
+	cp "$(FRAGMENT)" "$@"
+else
 	$(KBUILD) tinyconfig
 	cd $(LINUX_DIR) && ARCH=$(ARCH) ./scripts/kconfig/merge_config.sh -m -O . .config $(FRAGMENT)
+endif
 	$(KBUILD) olddefconfig
 
 config: $(CONFIG)
@@ -252,27 +273,48 @@ linux-build: $(PATCH_STAMP) $(CONFIG)
 	  $(SUITE_MAKE) --no-print-directory df-guard
 	$(KBUILD) -j$(JOBS) bzImage
 	$(KBUILD) -j$(JOBS) modules modules_prepare
+	# Kbuild may keep the image when only configuration metadata changed.
+	# Avoid repeating a full Kbuild check for every benchmark workload.
+	@if test "$(BZIMAGE)" -ot "$(CONFIG)"; then touch -c "$(BZIMAGE)"; fi
 	@ls -l $(BZIMAGE)
 
-# The benchmark VM needs devices and IPC that the regular carrier VM does not use.
-$(BENCHMARK_LINUX_FRAGMENT): linux/config.fragment test/benchmark/trends/linux.config.fragment
-	@mkdir -p "$(@D)"
-	cat $^ > "$@"
+# The baseline is the Asterinas image itself. Apply the two host requirements
+# to its embedded config instead of maintaining a second benchmark config.
+# Recheck the image even when a new container supplies an older file.
+.PHONY: benchmark-linux-host benchmark-linux-config benchmark-linux-baseline
+benchmark-linux-baseline: $(BENCHMARK_LINUX_FRAGMENT)
 
-.PHONY: benchmark-linux-host benchmark-linux-baseline
-benchmark-linux-host: $(BENCHMARK_LINUX_FRAGMENT)
-	$(SUITE_MAKE) linux FRAGMENT="$(BENCHMARK_LINUX_FRAGMENT)"
-ifneq ($(BENCHMARK_LINUX_REFERENCE),)
-	diff -u "$(BENCHMARK_LINUX_REFERENCE)" "$(CONFIG)"
+$(BENCHMARK_LINUX_FRAGMENT): force-linux-config-check $(BENCHMARK_LINUX_IMAGE) | $(LINUX_DIR)/Makefile
+	@mkdir -p "$(BUILD)"
+	@set -eu; tmp=$$(mktemp "$(BUILD)/.config.XXXXXX"); trap 'rm -f "$$tmp"' EXIT; \
+	  "$(LINUX_DIR)/scripts/extract-ikconfig" "$(BENCHMARK_LINUX_IMAGE)" > "$$tmp"; \
+	  grep -Fqx "# Linux/x86 $(LINUX_VERSION).0 Kernel Configuration" "$$tmp" || \
+	    { echo "Expected the Linux $(LINUX_VERSION).0 x86 benchmark image" >&2; exit 1; }; \
+	  "$(LINUX_DIR)/scripts/config" --file "$$tmp" -e KERNELET -d X86_VSYSCALL_EMULATION; \
+	  if ! cmp -s "$$tmp" "$@"; then mv "$$tmp" "$@"; fi
+
+benchmark-linux-config:
+	$(SUITE_MAKE) config FRAGMENT="$(abspath $(BENCHMARK_LINUX_FRAGMENT))"
+
+benchmark-linux-host:
+	$(SUITE_MAKE) linux FRAGMENT="$(abspath $(BENCHMARK_LINUX_FRAGMENT))"
+
+ifeq ($(abspath $(FRAGMENT)),$(abspath $(BENCHMARK_LINUX_FRAGMENT)))
+# The cache lookup and configuration fingerprint both read the generated file.
+linux $(LINUX_DIR)/.kernelet-config-request: | $(BENCHMARK_LINUX_FRAGMENT)
+linux-build $(BZIMAGE) config: | check-benchmark-linux-config
+check-benchmark-linux-config: $(CONFIG)
 endif
 
-# Refresh the cached baseline manually. The plain source tree never enters the
-# Kernelet patch target. Kconfig drops symbols supplied by those patches.
-benchmark-linux-baseline: benchmark-linux-host $(BENCHMARK_LINUX_DIR)/Makefile
-	cp "$(CONFIG)" "$(BENCHMARK_LINUX_DIR)/.config"
-	$(MAKE) -C "$(BENCHMARK_LINUX_DIR)" ARCH=$(ARCH) olddefconfig
-	"$(BENCHMARK_LINUX_DIR)/scripts/diffconfig" "$(CONFIG)" "$(BENCHMARK_LINUX_DIR)/.config"
-	$(MAKE) -C "$(BENCHMARK_LINUX_DIR)" ARCH=$(ARCH) -j$(JOBS) bzImage
+# The build tools report their versions and capabilities through Kconfig.
+# An unavailable pahole also hides the already disabled BTF option.
+.PHONY: check-benchmark-linux-config
+check-benchmark-linux-config:
+	@set -eu; changes=$$("$(LINUX_DIR)/scripts/diffconfig" "$(BENCHMARK_LINUX_FRAGMENT)" "$(CONFIG)"); \
+	  unexpected=$$(printf '%s\n' "$$changes" | sed -E \
+	    -e '/^[-+ ](PAHOLE_VERSION|PAHOLE_HAS_LANG_EXCLUDE|PAHOLE_HAS_SPLIT_BTF) /d' \
+	    -e '/^[-+ ](RUSTC_VERSION|RUSTC_LLVM_VERSION) /d' -e '/^-DEBUG_INFO_BTF n$$/d'); \
+	  test -z "$$unexpected" || { echo "Unexpected benchmark Kconfig changes" >&2; echo "$$unexpected" >&2; exit 1; }
 
 # --- out-of-tree modules ------------------------------------------------
 
@@ -511,6 +553,7 @@ ASTER_MEMORY_MIB ?= 1024
 ASTER_HOST_MEMORY ?= 3G
 endif
 endif
+ASTER_HOST_CPUS ?= $(or $(filter-out 1,$(SMP)),2)
 ASTER_MEMORY_MIB ?= 256
 ASTER_HOST_MEMORY ?= 2G
 ASTER_NATIVE_CONFIG := $(ASTER_NATIVE_STAGE)/asterinas.conf
@@ -550,7 +593,8 @@ asterinas:
 
 run-asterinas: stage-asterinas-workload
 	python3 tools/asterinas/run-asterinas.py run "$(ASTER_NATIVE_CONFIG)" "$(ASTER_NATIVE_SERIAL)" \
-	  $(call boot_timeout,1800) $(QEMU) -enable-kvm -cpu $(KLET_QEMU_CPU),+invtsc -smp $(if $(filter-out 1,$(SMP)),$(SMP),2) -m $(ASTER_HOST_MEMORY) \
+	  $(call boot_timeout,1800) $(QEMU) -enable-kvm -cpu $(ASTER_QEMU_CPU) \
+	  $(if $(ASTER_QEMU_MACHINE),-machine $(ASTER_QEMU_MACHINE)) -smp $(ASTER_HOST_CPUS) -m $(ASTER_HOST_MEMORY) \
 	  -display none -no-reboot -monitor none -kernel $(BZIMAGE) -initrd "$(ASTER_NATIVE_RUN)/host.cpio.gz" \
 	  -append "$(KERNEL_CMDLINE)" $(QEMU_EXTRA)
 
@@ -621,14 +665,20 @@ $(BZIMAGE): $(PATCH_STAMP) $(CONFIG)
 # missing from the log. Any other status fails the boot: 124 is the timeout,
 # a guest still running after TIMEOUT seconds; anything else, with no serial
 # log, is a QEMU that did not start.
-# The current one-page FPU layout cannot preserve AMX tile state.
-KLET_QEMU_CPU_EXCLUSIONS = ,-amx-tile,-amx-int8,-amx-bf16
+# vOSTD requires four-level paging. Its FPU layout cannot preserve AMX tile state.
+KLET_QEMU_CPU_EXCLUSIONS = ,-la57,-amx-tile,-amx-int8,-amx-bf16
 QEMU_CPU ?= host
 KLET_QEMU_CPU = $(QEMU_CPU)$(KLET_QEMU_CPU_EXCLUSIONS)
+ASTER_QEMU_CPU ?= $(KLET_QEMU_CPU),+invtsc
 
-.PHONY: print-qemu-cpu
+.PHONY: print-qemu-cpu print-asterinas-config
 print-qemu-cpu:
 	@printf '%s\n' '$(KLET_QEMU_CPU)'
+
+# Both benchmark collectors record the settings used by run-asterinas.
+print-asterinas-config:
+	@printf '%s\n' '$(ASTER_QEMU_CPU)' '$(ASTER_QEMU_MACHINE)' '$(ASTER_HOST_CPUS)' \
+	  '$(ASTER_HOST_MEMORY)' '$(ASTER_MEMORY_MIB)'
 
 run: $(BZIMAGE) $(INITRAMFS)
 	rm -f $(SERIAL)

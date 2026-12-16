@@ -14,11 +14,8 @@
 //! - [`MemStats`], counters of the host's memory paths, for the tests.
 //!
 //! vOSTD calls no Linux symbol. Everything it needs from the host arrives
-//! through [`Services`], except the four host offsets in [`BootArgs`] (where the
-//! current-task pointer and the preemption count sit in the per-CPU area, where
-//! a task's hooks pointer sits in its `task_struct`, and where the vCPU record
-//! sits from the hooks) that let it find its own [`VcpuRec`] and mirror its guard
-//! depth into the host's preemption count without a call.
+//! through [`Services`] and the boot arguments. Three offsets in [`BootArgs`]
+//! let vOSTD find its [`VcpuRec`] through the current carrier without a call.
 
 use core::{
     cell::UnsafeCell,
@@ -28,11 +25,15 @@ use core::{
 use crate::arch::trap::RawUserContext;
 
 /// The base image ABI. An image declares required table extensions in its boot requirements.
-pub const KLET_ABI_VERSION: u64 = 9;
+pub const KLET_ABI_VERSION: u64 = 10;
 
 const KLET_BOOT_STABLE_TSC: u32 = 1 << 0;
 const KLET_BOOT_FOUR_LEVEL_PT: u32 = 1 << 1;
 const KLET_BOOT_AGENT_XFER: u32 = 1 << 2;
+const KLET_BOOT_FLUSH_CURRENT: u32 = 1 << 3;
+
+/// Only for vm_flush. No active space means there is nothing to flush.
+pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
 
 // Return values of the user_run service.
 pub(crate) const KLET_RUN_SYSCALL: u64 = 0;
@@ -56,8 +57,6 @@ pub struct BootArgs {
     pub nr_vcpus: u64,
     /// The `gs:`-relative offset of the host's current-task pointer.
     pub gs_current_task: u64,
-    /// The `gs:`-relative offset of the host's preemption count.
-    pub gs_preempt_count: u64,
     /// The byte offset of the hooks pointer inside the host's task structure.
     pub task_hooks_off: u64,
     /// The byte offset of the vCPU record from the hooks pointer.
@@ -69,10 +68,6 @@ pub struct BootArgs {
     /// The cycle counter's frequency in kHz, or 0 if the host has no invariant
     /// counter to offer.
     pub tsc_khz: u64,
-    /// Non-zero if the kernelet should mirror its guard depth into the host's
-    /// preemption count. The endovisor's module parameter, for the experiment
-    /// that shows what the mirror buys.
-    pub mirror_preempt: u64,
     /// The sandbox's command line, from KLET_CREATE: what a bootloader's
     /// kernel command line is to a machine.
     pub cmdline_ptr: u64,
@@ -156,7 +151,6 @@ pub struct MemStats {
     pub wait_sleeps: AtomicU64,
     pub wakes: AtomicU64,
     pub spaces: AtomicU64,
-    pub lifted: AtomicU64,
 }
 
 /// The host functions the kernelet may call.
@@ -215,9 +209,6 @@ pub struct Services {
     /// Sleeps until this vCPU has a pending virtual interrupt, `deadline_ns`
     /// nanoseconds pass (0 means no deadline), or the sandbox is dying.
     pub vcpu_idle: unsafe extern "C" fn(deadline_ns: u64),
-    /// Gives the host processor back: the kernelet's guard depth just dropped
-    /// to zero and the host wants to reschedule.
-    pub vcpu_yield: unsafe extern "C" fn(),
     /// Called by a spin lock that has spun for a long time: the holder may be
     /// a vCPU the host has descheduled.
     pub vcpu_on_spin: unsafe extern "C" fn(),
@@ -258,15 +249,10 @@ pub struct EntryTable {
 // pointers and an integer.
 unsafe impl Sync for EntryTable {}
 
-/// One virtual CPU's record: a page the endovisor allocates and both sides
-/// write.
+/// One virtual CPU's record, embedded in its carrier.
 ///
-/// `pending` is written by the endovisor from any processor and cleared by
-/// vOSTD, so it is atomic. `preempt_info` is written only by the vCPU that owns
-/// the record, and read by the endovisor from a hard interrupt on the same
-/// processor, so a plain aligned 32-bit store is enough and an atomic
-/// read-modify-write would only cost a `lock` prefix on the hottest path there
-/// is.
+/// Any host CPU can post a pending interrupt. Only the guest running on
+/// this vCPU updates its preemption word after initialization.
 #[repr(C)]
 pub struct VcpuRec {
     /// This vCPU's index.
@@ -288,13 +274,6 @@ pub struct VcpuRec {
     /// comes out of reset with IF clear: vOSTD clears it once it can take an
     /// interrupt, which is once the record can be found.
     pub irq_off: UnsafeCell<u32>,
-    /// Non-zero exactly while the host's per-processor preemption count includes
-    /// the kernelet's one. It is *not* the same as "in a critical section": it is
-    /// set just after the host's count goes up and cleared just before it comes
-    /// down, so that the endovisor can tell a genuine failure of the mirror from
-    /// the two-instruction windows in which the kernelet is between the two
-    /// updates and is about to fix it.
-    pub mirrored: UnsafeCell<u32>,
     /// Where the endovisor interrupted the kernelet, for `virq_entry`.
     pub virq_ip: UnsafeCell<u64>,
     /// The address space this vCPU has activated: a space id, or 0 for none.
@@ -339,6 +318,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     max_vcpus: crate::cpu::MAX_CPUS as u32,
     boot_requirements: KLET_BOOT_FOUR_LEVEL_PT
         | KLET_BOOT_AGENT_XFER
+        | KLET_BOOT_FLUSH_CURRENT
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {
@@ -372,7 +352,7 @@ pub(crate) unsafe fn init_tables(boot: *const BootArgs, svc: *const Services) {
     NR_SPACE_RECS.store((*boot).nr_space_recs as usize, Ordering::Relaxed);
     MEM_STATS.store((*boot).mem_stats as usize, Ordering::Relaxed);
     SERVICES.store(svc as usize, Ordering::Release);
-    // Last: this is what makes the vCPU record reachable and the mirror live.
+    // Last: this is what makes the vCPU record reachable.
     crate::vcpu::init_host_offsets(&*boot);
 }
 

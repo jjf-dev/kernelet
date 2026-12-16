@@ -177,7 +177,7 @@ The bridge checks `KLET_GET_API_VERSION` and looks up the registered Asterinas i
 
 `bridge: persist_new_instance_key(); enter_sandbox_cgroup(); sandbox_fd = ioctl(endovisor_fd, KLET_CREATE, &create)`
 
-The bridge records a fresh 16-byte random key before requesting any retained sandbox resources. The bridge enters the requested absolute cgroup v2 path or creates a private child beneath its inherited cgroup. It supplies the image ID, vCPU count, memory and task limits, and boot command line in `struct klet_create`. The endovisor returns a close-on-exec sandbox descriptor. The initial implementation requests one vCPU.
+The bridge records a fresh 16-byte random key before requesting any retained sandbox resources. The bridge enters the requested absolute cgroup v2 path or creates a private child beneath its inherited cgroup. It supplies the image ID, vCPU count, memory and task limits, and boot command line in `struct klet_create`. The endovisor returns a close-on-exec sandbox descriptor. The bridge requests one vCPU.
 
 `bridge: ioctl(sandbox_fd, KLET_SET_INITRAMFS, &archive_fd)`
 
@@ -187,7 +187,7 @@ The bridge records a fresh 16-byte random key before requesting any retained san
 
 The bridge supplies the saved key, the process pidfd, and the two peer sockets. The control socket carries lifecycle requests and replies, keepalives, terminal resizes and per-stream output acknowledgements. The data socket carries workload input, output and EOF notifications. The guest sends at most one unacknowledged data frame per output so a slow stdout reader leaves stderr and the control socket usable. The endovisor retains its own references and watches the pidfd. Later CLI invocations can reopen the same sandbox by key even after the proxy or the bridge exits.
 
-**Temporary transport ABI.** Image ABI 9 with the agent-transfer boot requirement exposes the two sockets through the nonblocking `agent_xfer` service. Inside Asterinas, PID 1 uses `/dev/runkl-control` and `/dev/runkl-io`. These endpoints and the two socket fields of `KLET_MANAGE` can be replaced when vsock becomes available. [Kernelet ABI](../design/the-kernelet-abi.md)
+**Temporary transport ABI.** The guest image requires `KLET_BOOT_AGENT_XFER` to access the two sockets through the nonblocking `agent_xfer` service. Inside Asterinas, PID 1 uses `/dev/runkl-control` and `/dev/runkl-io`. These endpoints and the two socket fields of `KLET_MANAGE` can be replaced when vsock becomes available. [Kernelet ABI](../design/the-kernelet-abi.md)
 
 `bridge: vcpu_exec_fd = ioctl(sandbox_fd, KLET_GET_VCPU_EXEC_FD, &vcpu_index); carrier_host_pid = fork()`
 
@@ -308,7 +308,7 @@ The delete CLI runs the remaining `poststop` hooks and removes the container rec
 
 #### Control transport and failure handling
 
-The target design carries lifecycle messages and workload I/O over TypedIO vsock or VirtIO vsock, through a host backend and matching Asterinas frontend. The proxy and agent must continue processing lifecycle requests and keepalive while standard-stream forwarding is blocked. Both frame their messages to handle partial reads and writes, identify each stream and its EOF, and forward data using bounded chunks, buffering, and readiness notification. The initial implementation uses the two host Unix stream sockets installed by `KLET_MANAGE` and the PID 1 character devices described above.
+The target design carries lifecycle messages and workload I/O over TypedIO vsock or VirtIO vsock, through a host backend and matching Asterinas frontend. The proxy and agent must continue processing lifecycle requests and keepalive while standard-stream forwarding is blocked. Both frame their messages to handle partial reads and writes, identify each stream and its EOF, and forward data using bounded chunks, buffering, and readiness notification. The proxy and agent use the two host Unix stream sockets installed by `KLET_MANAGE` and the PID 1 character devices described above.
 
 The proxy periodically sends `ping`, and the agent responds with a matching `pong`. The agent must answer while lifecycle operations are pending, including while waiting for the child's exec result. After consecutive missed probes reach a threshold, the proxy requests sandbox termination through `KLET_KILL` and waits for the sandbox exit record before releasing workload resources. Probe timing remains an implementation parameter; a pending `start` can still complete normally while the agent continues to answer probes.
 

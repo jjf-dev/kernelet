@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
-//! The preemption guard: real OSTD's type, whose count lives in the vCPU
-//! record and, through the mirror, in the host's preemption count (see
-//! [`super::cpu_local`]).
+//! A guest preemption guard keeps a task on its virtual CPU.
 
-use super::cpu_local::IrqDelivery;
 use crate::{sync::GuardTransfer, task::atomic_mode::InAtomicMode};
 
 /// A guard for disabled preemption.
@@ -12,22 +9,14 @@ use crate::{sync::GuardTransfer, task::atomic_mode::InAtomicMode};
 #[must_use]
 #[derive(Debug)]
 pub struct DisabledPreemptGuard {
-    delivery: IrqDelivery,
+    _private: (),
 }
 
 impl !Send for DisabledPreemptGuard {}
 impl !Sync for DisabledPreemptGuard {}
 
-// SAFETY: the guard masks this vCPU's virtual interrupts and raises the host's
-// preemption count, which meets the second sufficient condition for atomic mode.
+// SAFETY: The guest scheduler cannot switch tasks while the depth is nonzero.
 unsafe impl InAtomicMode for DisabledPreemptGuard {}
-
-impl DisabledPreemptGuard {
-    pub(crate) fn new(delivery: IrqDelivery) -> Self {
-        super::cpu_local::inc_guard_count();
-        Self { delivery }
-    }
-}
 
 impl GuardTransfer for DisabledPreemptGuard {
     fn transfer_to(&mut self) -> Self {
@@ -37,11 +26,13 @@ impl GuardTransfer for DisabledPreemptGuard {
 
 impl Drop for DisabledPreemptGuard {
     fn drop(&mut self) {
-        super::cpu_local::dec_guard_count(self.delivery);
+        super::cpu_local::dec_guard_count();
     }
 }
 
-/// Disables preemption.
+/// Prevents guest task switches while allowing unmasked virtual interrupts.
+/// Linux may still preempt or migrate the carrier.
 pub fn disable_preempt() -> DisabledPreemptGuard {
-    DisabledPreemptGuard::new(IrqDelivery::Deliver)
+    super::cpu_local::inc_guard_count();
+    DisabledPreemptGuard { _private: () }
 }

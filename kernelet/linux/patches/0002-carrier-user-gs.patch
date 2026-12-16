@@ -1,6 +1,6 @@
 --- a/arch/x86/kernel/process_64.c
 +++ b/arch/x86/kernel/process_64.c
-@@ -469,6 +469,8 @@
+@@ -470,6 +470,8 @@
  	return gsbase;
  }
  
@@ -9,12 +9,12 @@
  void x86_gsbase_write_cpu_inactive(unsigned long gsbase)
  {
  	if (boot_cpu_has(X86_FEATURE_FSGSBASE)) {
-@@ -481,6 +483,8 @@
- 		wrmsrl(MSR_KERNEL_GS_BASE, gsbase);
+@@ -483,6 +485,8 @@
  	}
  }
-+
-+EXPORT_SYMBOL_GPL(x86_gsbase_write_cpu_inactive);
  
++EXPORT_SYMBOL_GPL(x86_gsbase_write_cpu_inactive);
++
  unsigned long x86_fsbase_read_task(struct task_struct *task)
  {
+ 	unsigned long fsbase;

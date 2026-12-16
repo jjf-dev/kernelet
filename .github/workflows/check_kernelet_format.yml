@@ -12,10 +12,15 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Install format and lint tools
+      - name: Install Rust formatting and lint tools
+        run: rustup component add rustfmt clippy
+      - name: Install clang-format
         run: |
-          rustup component add rustfmt clippy
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y clang-format-18
-      - run: make -C kernelet check-format CLANG_FORMAT=clang-format-18
-      - run: make -C kernelet clippy
+      - name: Check Rust formatting
+        run: make -C kernelet check-rust-format
+      - name: Check C formatting
+        run: make -C kernelet check-c-format CLANG_FORMAT=clang-format-18
+      - name: Run Clippy
+        run: make -C kernelet clippy

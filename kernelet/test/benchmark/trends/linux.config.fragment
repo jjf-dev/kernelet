@@ -1,8 +1,0 @@
-# SPDX-License-Identifier: MPL-2.0
-# Keep the benchmark guest boot setup, loopback tests and LMbench semaphores usable.
-CONFIG_INET=y
-CONFIG_NETDEVICES=y
-CONFIG_VIRTIO_NET=y
-CONFIG_EXT2_FS=y
-CONFIG_SYSVIPC=y
-CONFIG_FILE_LOCKING=y

@@ -23,7 +23,7 @@ class BuildTests(unittest.TestCase):
             "schema": 1, "id": str(run_id), "attempt": 1,
             "time": f"2026-12-{run_id:02d}T00:00:00+00:00",
             "sha": str(run_id) * 40, "trigger": "workflow_dispatch",
-            "branch": branch, "repository": "asterinas/kernelet-prototype",
+            "branch": branch, "repository": "TongmingLAIC/kernelet",
             "environment": {"arch": "x86_64"}, "systems": SYSTEMS,
             "workloads": {workload: {
                 "metrics": {"latency": {"title": "Latency", "unit": "ns",

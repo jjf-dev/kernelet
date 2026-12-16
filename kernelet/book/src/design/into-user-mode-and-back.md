@@ -10,8 +10,9 @@ Everything is now in place for the hundred-line kernel to run its program. The k
 
 ```rust
 fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
-    self.user_context.general.rflags |= RFLAGS_IF | RFLAGS_ID;
+    self.user_context.general.rflags |= RFLAGS_IF;
     loop {
+        crate::task::scheduler::might_preempt();
         let guard = crate::irq::disable_local();
         hooks.pre_user_run(&guard);
         // Copy the active FS and GS selectors and bases into the context before user_run,
@@ -39,6 +40,8 @@ fn execute<T: UserModeHooks>(&mut self, hooks: &T) -> ReturnReason {
 }
 ```
 
+Before each entry into user mode, vOSTD checks for a pending scheduling request. This covers both a timer interrupt in a CPU-bound application and a request raised during a system call. The check comes before `pre_user_run` so the task that resumes can restore its own user state.
+
 `user_run` returns `0` for a system call and `1` for an exception.
 A virtual interrupt that interrupted guest user execution returns `2`.
 An event pending before guest execution begins returns `3`.
@@ -63,13 +66,12 @@ static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
 		WRITE_ONCE(c->state, KLET_RUNNING);
 		return KLET_RUN_KERNEL_EVENT;
 	}
-	klet_mirror_out(c, false);                  /* give Linux its preemption count back: the mirror, built later */
 	klet_switch(&c->coro_sp, c->linux_sp);      /* to the Linux stack, inside whichever hook entered us */
 	return c->run_ret;                          /* ... much later, with the reason the hook recorded */
 }
 ```
 
-The switch lands inside the `klet_enter` that last entered the kernelet on this carrier, which returns into its caller. That caller is always one of the two hooks: on the very first trip it is the resume hook, running on the carrier's way out of the `execveat` that made it (chapter 8), and on every later trip it is whichever hook brought the carrier in.
+The switch lands inside the `klet_enter` that last entered the kernelet on this carrier, which returns into its caller. That caller is always one of the two hooks: on the very first trip it is the resume hook, running on the carrier's way out of the [`execveat` that made it](carriers.md#a-carrier-is-born-by-fork-and-exec), and on every later trip it is whichever hook brought the carrier in.
 
 ## Putting the registers where Linux will find them
 
@@ -223,7 +225,7 @@ Every other signal the drain finds is discarded, with one exception left for Lin
 
 `SIGKILL` and `SIGSTOP` are left in the queue. The first is how the operator and the endovisor end a carrier, and Linux acts on it in the same loop. The second takes effect at the carrier's next return to user mode, where Linux stops it as it stops any task; a stopped carrier is a stopped virtual CPU until `SIGCONT`, and a virtual CPU that does not return to user mode, because it is idle or runs only kernel tasks, keeps running with the stop pending.
 
-Most signals never reach the queue at all, and that is arranged earlier. The binary-format handler of chapter 8 sets every signal but `SIGKILL` and `SIGSTOP`, which cannot be, to be *ignored*, and clears the signal mask, in every carrier, since each arrives by an exec of its own. An ignored signal is discarded the moment it is sent, so an operator's `SIGTERM`, `SIGQUIT` or `SIGTSTP` to a carrier does nothing.
+Most signals never reach the queue at all, and that is arranged earlier. The [binary-format handler](carriers.md#a-carrier-is-born-by-fork-and-exec) sets every signal but `SIGKILL` and `SIGSTOP`, which cannot be, to be *ignored*, and clears the signal mask, in every carrier, since each arrives by an exec of its own. An ignored signal is discarded the moment it is sent, so an operator's `SIGTERM`, `SIGQUIT` or `SIGTSTP` to a carrier does nothing.
 
 The drain alone would not do, for two reasons. A signal whose default action is to end the task without a core dump, `SIGTERM`, `SIGINT`, `SIGPIPE` and their kind, is fatal at the moment it is sent: the sender sees that nothing will catch it and turns it into a `SIGKILL` on the spot ([`complete_signal()`](https://elixir.bootlin.com/linux/v6.12/source/kernel/signal.c#L994)), before any drain. And the drain runs at the top of one pass of the exit loop, while Linux delivers signals later in the same pass if one was pending when the pass began, so a `SIGQUIT` that arrived between the two would dump core and end the carrier.
 
@@ -243,7 +245,7 @@ static void klet_on_resume(struct pt_regs *regs)
 			klet_carrier_die(c);                                 /* stopping a kernelet, later */
 			return;
 		}
-		if (c->state == KLET_NEW) {                              /* the first time, out of the exec: wait for the sandbox's start, then enter (chapter 8) */
+		if (c->state == KLET_NEW) {                              // On return from `exec`, wait for the sandbox to start, then enter.
 			if (!klet_vcpu_await(c)) { klet_carrier_die(c); return; }
 			klet_enter(c, KLET_RUN_KERNEL_EVENT);
 			continue;
@@ -293,53 +295,58 @@ Page faults on tenant memory take a shorter path through the endovisor's own fau
 
 ## Hello, world
 
-With chapters 6 to 10 built, `make -C poc hello` boots Linux in QEMU, loads the module, runs the holder, and this appears in the serial log (the run is `.build/serial-hello.log`; one line of Linux's own about an out-of-tree module, the lines of a self-test of the interface that the test runs first, and the counters printed at unload are left out):
+`make -C poc hello` boots Linux in QEMU, loads the module, runs the holder, and writes the serial log to `.build/serial-hello.log`. This excerpt omits unrelated Linux messages, the interface self-test and the counters printed at unload.
 
 ```
 INIT: loading endovisor.ko
-kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 6, watch on, mirror on, fpu area 1088 B, tsc 3791992 kHz
+kernelet: endovisor loaded: /dev/endovisor, API 2, image ABI 10, fpu area 2432 B, tsc 2993050 kHz
 INIT: running /tests/10-hello
 RUN-TEST: running /holder register hello /hello.image
-kernelet: PIE image loaded: 155648 bytes, 94208 shared, 61440 private per instance, 358 relative relocations
-kernelet: kind 0 "hello" registered: an image of 144984 bytes, PIE text offsets [0x0, 0xec05), 94208 bytes shared
+kernelet: PIE image loaded: 167936 bytes, 155648 shared, 12288 private per instance, 557 relative relocations
+kernelet: kind 0 "hello" registered: an image of 232328 bytes, PIE text offsets [0x0, 0x172a0), 155648 bytes shared
 holder: kind 0 registered: hello from /hello.image
 RUN-TEST: /holder register hello /hello.image exited 0
 RUN-TEST: running /holder run -c /sys/fs/cgroup/sandbox --console /hello.console --log /hello.log hello 1
 kernelet: sandbox 0 created: kind 0 "hello", 1 vcpu(s), memory 4096 KiB (max 65536 KiB), max_tasks 256, cmdline ""
 holder: sandbox 0 created: kind hello, 1 vcpu(s), cmdline ""
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) arrived as kernelet/0/0: address space emptied, every signal ignored, dumpable 1 -> 0
-kernelet: sandbox 0: PIE mapping [0xffffac31c009b000, 0xffffac31c00c1000), shared 94208 bytes, private 61440 bytes
-kernelet: sandbox 0: host offsets: gs:current 0x1fac0, gs:preempt_count 0x1fac8, task->carrier_hooks +1968, hooks->vrec +16
-kernelet: sandbox 0 started: kind "hello" loaded as its instance (61440 bytes of private data), grant 4096 KiB at 0xc00000, charged to its control group
+kernelet: sandbox 0: vcpu 0 carrier (pid 53) arrived as kernelet/0/0: address space emptied, every signal ignored, dumpable 1 -> 0
+kernelet: sandbox 0: PIE mapping [0xffffbaf8000b3000, 0xffffbaf8000dc000), shared 155648 bytes, private 12288 bytes
+kernelet: sandbox 0: host offsets: gs:current 0x1fac0, task->carrier_hooks +1968, hooks->vrec +16
+kernelet: sandbox 0 prepared: kind "hello" loaded as its instance (12288 bytes of private data), grant 4096 KiB, charged to its control group
 kernelet: sandbox 0: every virtual CPU's carrier has arrived (1); booting the kernelet
-kernelet: service stub: 71 cycles through the stack switch, 42 for the service body alone (least of 7 rounds of 2000, rdtsc, interrupts off)
-kernelet: space 1 created: root 0x7c9000, area [0x10000, 0x7ffffffff000), its own inode, mm owner a task
+kernelet: service stub: 8 cycles through the stack switch, 0 for the service body alone (least of 7 rounds of 2000, rdtsc, interrupts off)
+kernelet: space 1 created: root 0x7ca000, area [0x10000, 0x7ffffffff000), its own inode, mm owner a task
 kernelet: stopped, exit code 0
 kernelet: arming the eviction sweep every 1000 us on 2 cpu(s)
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) dying
-kernelet: sandbox 0: vcpu 0 carrier (pid 50) lifeline closed, the last one
-kernelet: sandbox 0 is gone: 7 heap block(s) the kernelet still held freed (752 bytes), 2 kernelet stack(s) returned to vmalloc (1 still in use)
+kernelet: sandbox 0: vcpu 0 carrier (pid 53) dying
+kernelet: sandbox 0: vcpu 0 carrier (pid 53) lifeline closed, the last one
+kernelet: sandbox 0 is gone: 9 heap block(s) the kernelet still held freed (33504 bytes), 2 kernelet stack(s) returned to vmalloc (1 still in use)
 kernelet: sandbox 0 exited: the kernel proper powered off, exit code 0
-holder: sandbox 0 at its end: state 5 (exited), 1 vcpu(s), 4096 KiB granted, 14022 service call(s), 0 virtual interrupt(s), 0 line(s) dropped
-holder: sandbox 0 at its end: vcpu 0 pid 50 state 3 (gone), ran 34 ms, waited 0 ms runnable
+holder: sandbox 0 at its end: state 5 (exited), 1 vcpu(s), 4096 KiB granted, 14024 service call(s), 0 virtual interrupt(s), 0 line(s) dropped
+holder: sandbox 0 at its end: vcpu 0 pid 53 state 3 (gone), ran 3 ms, waited 0 ms runnable
 kernelet: sandbox 0 destroyed
 holder: sandbox 0 exited: the kernel proper powered off, exit code 0
 holder: no carrier left (module references: 0)
 RUN-TEST: /holder run -c /sys/fs/cgroup/sandbox --console /hello.console --log /hello.log hello 1 exited 0
 RUN-TEST: /hello.console: Hello, world
-RUN-TEST: /hello.console: 
+RUN-TEST: /hello.console:
 RUN-TEST: /hello.console: 2 line(s)
-RUN-TEST: /hello.log: vOSTD up: grant 0xc00000..0x1000000, linear map 0xffff93d1c0000000, 1 vCPU(s), tsc 3791992 kHz, fpu area 1088 B
-RUN-TEST: /hello.log: vOSTD: heap: a 64-byte allocation and its free, 748 cycles the pair (least of 7 rounds of 1000, rdtsc)
+RUN-TEST: /hello.log: vOSTD up: grant 4096 KiB, linear map 0xffff9efe80000000, 1 vCPU(s), tsc 2993050 kHz, fpu area 2432 B
+RUN-TEST: /hello.log: vOSTD: heap: a 64-byte allocation and its free, 277 cycles the pair (least of 7 rounds of 1000, rdtsc)
 RUN-TEST: /hello.log: 2 line(s)
 RUN-TEST: done
 INIT: /tests/10-hello exited 0
 INIT: unloading endovisor
 kernelet: endovisor unloaded
+INIT: unloaded endovisor
 INIT: done
 ```
 
-The log follows one sandbox from registration to destruction. The holder registers the image as a kind, and the endovisor validates its PIE layout and retains its shared pages (chapter 5); the holder creates the sandbox with a console file and a log file, and forks and execs its one carrier, which the handler turns into one (chapter 8); the endovisor maps the shared code with private relocated data, publishes the offsets by which vOSTD will find its way around Linux, and allocates the grant (chapters 5 and 6), and, every carrier having arrived, boots the kernelet, which enters the image and, before anything else, times a heap allocation and its free and then, at its first log line, a service call that does nothing (the numbers are the subject of the last chapter); the kernel proper creates its address space; the program's `write` arrives by the syscall hook and the kernel proper prints the message through `console_write` to the console file, followed by the message's own newline as an empty line; its `exit` becomes the `stop` service, which arms the sweep that takes a processor back from a virtual CPU left spinning; the carrier dies and its lifeline closes, and the last release returns what the kernelet held, the stack the stopping carrier was still standing on included; the holder reads the sandbox's statistics and closes its descriptor, releasing the remaining resources; the test prints the two files; the module's reference count reaches zero and it unloads.
+The log follows one sandbox from registration to destruction. The holder [registers the image](the-endovisor-uapi.md#the-image-format-and-its-requirements) as a kind. The endovisor validates its PIE layout and retains its shared pages. The holder then creates the sandbox with a console file and a log file and [starts its one carrier](carriers.md#a-carrier-is-born-by-fork-and-exec) by fork and exec.
+
+The endovisor maps the shared code with private relocated data, publishes the offsets by which vOSTD will find its way around Linux, and [allocates the grant](the-kernelet-abi.md#the-grant-and-the-direct-map). Once the carrier arrives, the endovisor boots the kernelet. The kernelet times a heap allocation and its free on entry, then a service call that does nothing at its first log line. [What it costs](what-it-costs.md#the-crossing) explains the measurements.
+
+The kernel proper creates its address space. The program's `write` arrives by the syscall hook and the kernel proper prints the message through `console_write` to the console file, followed by the message's own newline as an empty line. Its `exit` becomes the `stop` service, which arms the sweep that takes a processor back from a virtual CPU left spinning. The carrier dies and its lifeline closes. The last release returns what the kernelet held, including the stack the stopping carrier was still standing on. The holder reads the sandbox's statistics and closes its descriptor, releasing the remaining resources. The test prints the two files and the module unloads when its reference count reaches zero.
 
 The build checks that the console file holds the greeting, that the serial log has the exit code, a clean unload, and no Linux error report.
 

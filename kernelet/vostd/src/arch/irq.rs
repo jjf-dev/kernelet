@@ -4,9 +4,7 @@
 //!
 //! On bare metal these are `cli`, `sti` and a test of RFLAGS.IF. Here they are the
 //! vCPU record's `irq_off` flag, which is what makes the endovisor leave a virtual
-//! interrupt pending instead of delivering it, and which — mirrored into the host's
-//! own preemption count — also stops the host preempting the carrier in the middle
-//! of a critical section.
+//! interrupt pending. Linux may still preempt the carrier.
 
 use crate::task::preempt::cpu_local;
 

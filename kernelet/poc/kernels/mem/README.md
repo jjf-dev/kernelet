@@ -14,7 +14,7 @@ The tests go by E-numbers in the code and the logs:
 
 | mode | test | what it checks |
 |---|---|---|
-| `func` | `make -C poc mem-func` | E2: pages mapped by `vm_map` take no Linux fault; one tenant fault maps a sixteen-page fault-around window. E3: a protection change keeps the entries present; a write to a read-only page is one `pfn_mkwrite` report. E4: a map under a preemption guard is legal because the service prologue lifts the mirror, and nothing switches. E10: `PROT_NONE` and back through the withheld set, contents intact |
+| `func` | `make -C poc mem-func` | E2: pages mapped by `vm_map` take no Linux fault; one tenant fault maps a sixteen-page fault-around window. E3: a protection change keeps the entries present; a write to a read-only page is one `pfn_mkwrite` report. E4: a map under a preemption guard succeeds without a guest task switch. E10: `PROT_NONE` and back through the withheld set, contents intact. An IRQ switches spaces under a preemption guard while the task flushes the current space. |
 | `r2` | `make -C poc mem-r2` | E5: Linux sleeps in `vm_map` under a guest spin lock, the mapping succeeds and the guest task keeps its CPU |
 | `conc` | `make -C poc mem-conc` | E8: lockless copies on one vCPU against map/unmap loops on the other see no torn page and no foreign frame; a second cursor waits in `vm_wait` for one whose holder sleeps in `vm_map`. E11: a process exits under a copy into its memory, no frame is freed before the grace period, and the space is retired with interrupts off and drained later |
 | `kill` | `make -C poc mem-kill` | E11: vCPU 1's carrier of a two-thread process is preempted by a competitor on its processor, sent `SIGTERM` and `SIGUSR1`, then 2000 rounds of `SIGQUIT`, `SIGABRT`, `SIGTSTP`, `SIGTTIN` and `SIGTTOU` (all ignored, and discarded when sent: it lives and runs, and none reaches its queue), stopped and continued (`SIGSTOP`, `SIGCONT`), then killed from outside while vCPU 0's thread faults in the same address space; the kill ends the whole sandbox cleanly. Meanwhile vCPU 1's tenant runs the rewind check: it counts in a register and in memory together, with a system call between batches, and a return to user mode that put back an earlier system call's registers would part the two |
@@ -22,10 +22,12 @@ The tests go by E-numbers in the code and the logs:
 | `pressure` | `make -C poc mem-pressure` | E7: every entry survives Linux's reclaim while the guest swaps |
 | `perf` | `make -C poc mem-perf` (measurement) | E6: first touch, map, protect, read after protect, copies. E9: fork of 64 MiB, the child's reads, the parent's re-reads, munmap |
 
-The book explains the services, the area, faults and adoption in chapter 15,
-the walk, copies, frame references, the range lock, the withheld set, the
-retire list and the sleeping contract in chapter 16, and the numbers in
-chapter 17.
+[Tenant memory on Linux's page tables](../../../book/src/design/tenant-memory-on-linux-page-tables.md)
+explains the services, the area, faults and adoption.
+[What vOSTD adds on top](../../../book/src/design/what-vostd-adds-on-top.md)
+explains the walk, copies, frame references, the range lock, the withheld set,
+the retire list and the sleeping contract.
+[What it costs](../../../book/src/design/what-it-costs.md#memory) gives the numbers.
 
 ## Files
 

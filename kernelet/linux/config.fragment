@@ -93,12 +93,8 @@ CONFIG_SECCOMP_FILTER=y
 # CONFIG_PREEMPT_NONE is not set
 # CONFIG_PREEMPT_VOLUNTARY is not set
 CONFIG_PREEMPT=y
-# PREEMPT_DYNAMIC turns cond_resched() and the interrupt-exit preemption into
-# static calls that `preempt=none|voluntary|full` on the kernel command line
-# switches at boot. One kernel binary is then enough for both the default runs
-# (full) and the watch-timer test, `make yield` (none). Without it,
-# CONFIG_PREEMPTION=y makes cond_resched() compile to nothing at all, which is
-# precisely the situation the watch timer exists for.
+# Exercise full, none and voluntary preemption on the same kernel.
+# The endovisor supplies a scheduling point under none and voluntary.
 CONFIG_PREEMPT_DYNAMIC=y
 
 # --- cgroups ------------------------------------------------------------
@@ -136,19 +132,16 @@ CONFIG_CGROUP_CPUACCT=y
 # Scheduler statistics, for /proc/<pid>/{status,sched} and cpu.stat.
 CONFIG_SCHED_INFO=y
 CONFIG_SCHEDSTATS=y
-# PREEMPT_NOTIFIERS has no prompt of its own; CONFIG_KERNELET selects it (see
-# the patch). It is how the endovisor counts, exactly rather than by sampling,
-# every involuntary switch-out of a carrier that was holding a guard.
+# CONFIG_KERNELET selects PREEMPT_NOTIFIERS to rearm the virtual timer
+# after migration and account for time a carrier spends off CPU.
 # RSEQ, and with it CONFIG_SCHED_MM_CID: without it a carrier that changes its
 # address space leaks a concurrency id per adoption and nothing shows it, so the
 # kernelet_switch_mm() helper's mm_cid brackets would be dead code here.
 CONFIG_RSEQ=y
 
 # --- tenant memory on Linux's page tables --------------------------------
-# Every memory test checks for "sleeping function called from invalid
-# context": a VmSpace service may sleep while the kernelet holds a preemption
-# guard, which is legal only because the service prologue lifts the mirrored
-# preemption count first (E4, in make mem-func).
+# A host memory service may sleep while a guest preemption guard is held.
+# Detect any accidental sleep in a Linux atomic context.
 CONFIG_DEBUG_ATOMIC_SLEEP=y
 # For E7 (make mem-pressure), memory pressure that makes reclaim actually run: a swap device on a
 # virtio disk (so anonymous memory can be reclaimed and rmap is walked),

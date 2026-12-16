@@ -14,7 +14,7 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-ostd = { package = "vostd", path = "../../../vostd" }
+ostd = { package = "vostd", path = "../../../vostd", features = ["track-idle-calls"] }
 align_ext.workspace = true
 
 [lints]

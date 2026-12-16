@@ -13,8 +13,8 @@
 //!
 //! - `func`: mapped pages need no Linux fault (E2), one tenant fault maps a
 //!   whole fault-around window (E2), a protection change leaves the entries
-//!   present (E3), a map under a preemption guard is legal because the service
-//!   lifts the mirror (E4), and a page without read permission goes through
+//!   present (E3), a map under a guest guard preserves the current task
+//!   (E4), and a page without read permission goes through
 //!   the withheld set and back (E10);
 //! - `r2`: a host memory service sleeps under a guest spin lock without
 //!   switching guest tasks (E5);
@@ -678,9 +678,11 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     }
 
     static PENDING: SpinLock<Option<(Arc<VmSpace>, UFrame)>> = SpinLock::new(None);
+    static FAULT_CALLS: AtomicUsize = AtomicUsize::new(0);
     const PAGE: usize = REGION_F;
 
     ostd::mm::fault::inject_user_page_fault_handler(|exception| {
+        FAULT_CALLS.fetch_add(1, Ordering::Relaxed);
         let CpuException::PageFault(fault) = exception else {
             return Err(());
         };
@@ -745,6 +747,13 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     let other = Arc::new(VmSpace::new());
     map_frames(&other, PAGE, &new_frames(1), rw());
     other.activate(&ostd::irq::disable_local());
+    // The unfinished reader still names the first space's missing page.
+    // Its fault must not reach the handler for the newly active space.
+    let calls = FAULT_CALLS.load(Ordering::Relaxed);
+    let result = reader.read_fallible(&mut VmWriter::from(&mut data[..]));
+    assert_eq!(result, Err((ostd::Error::PageFault, 0)));
+    assert_eq!(FAULT_CALLS.load(Ordering::Relaxed), calls);
+
     let (other_reader, other_writer) = other.reader_writer(PAGE, 4).unwrap();
     assert_eq!(
         other_writer.atomic_compare_exchange(&first_reader, 0u32, 1),
@@ -768,8 +777,69 @@ fn check_lazy_copy(space: &Arc<VmSpace>) {
     );
 }
 
+/// A guest preemption guard pins the task, but an IRQ can replace the
+/// vCPU's last reference to the active space while the task issues flushes.
+fn check_irq_activation(restore: &Arc<VmSpace>) {
+    static SWITCHED: AtomicBool = AtomicBool::new(false);
+
+    let temporary = Arc::new(VmSpace::new());
+    let old = Arc::downgrade(&temporary);
+    let next = Arc::downgrade(restore);
+    let _pin = disable_preempt();
+    temporary.activate(&ostd::irq::disable_local());
+    drop(temporary);
+    assert_eq!(old.strong_count(), 1);
+
+    let before = stats();
+    TlbFlushOp::for_all().perform_on_current();
+    ostd::timer::register_callback_on_cpu(move || {
+        if !SWITCHED.load(Ordering::Relaxed) {
+            next.upgrade()
+                .unwrap()
+                .activate(&ostd::irq::disable_local());
+            SWITCHED.store(true, Ordering::Release);
+        }
+    });
+    let start = read_tsc();
+    let timeout = ostd::time::tsc_khz().max(1_000_000) * 100;
+    let mut ranges = 0;
+    while !SWITCHED.load(Ordering::Acquire) && read_tsc().wrapping_sub(start) < timeout {
+        TlbFlushOp::for_single(REGION_A).perform_on_current();
+        ranges += 1;
+        // Give the watch timer guest instructions to interrupt between
+        // services. It cannot inject an upcall while the host is flushing.
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
+    }
+    TlbFlushOp::for_single(REGION_A).perform_on_current();
+    let delta = stats().since(&before);
+    expect(
+        "IRQ replaces the active space under a preemption guard",
+        SWITCHED.load(Ordering::Acquire)
+            && old.strong_count() == 0
+            && restore.reader(REGION_A, 1).is_ok()
+            && delta.flush_alls == 1
+            && delta.flushes == ranges + 1,
+        format_args!("full={} ranges={}", delta.flush_alls, delta.flushes),
+    );
+}
+
 /// The functional tests of tenant memory, in one tenant process.
 fn func_main() {
+    // No space is active yet. Only the cursor has a target to flush.
+    {
+        let space = VmSpace::new();
+        let pin = disable_preempt();
+        let range = REGION_A..REGION_A + PAGE_SIZE;
+        let mut cursor = space.cursor_mut(&pin, &range).unwrap();
+        let before = stats();
+        TlbFlushOp::for_all().perform_on_current();
+        assert_eq!(stats().flush_alls, before.flush_alls);
+        cursor.flusher().issue_tlb_flush(TlbFlushOp::for_all());
+        cursor.flusher().dispatch_tlb_flush();
+        assert_eq!(stats().flush_alls, before.flush_alls + 1);
+    }
     let mut t = new_tenant();
 
     // E2a: map 2 MiB eagerly, then the tenant touches every page.
@@ -874,21 +944,15 @@ fn func_main() {
     let d = stats().since(&s0);
     let bad = t.run(CMD_CHECK, REGION_Q, 1, 0x4040, 0);
     println!(
-        "MEM-RESULT e4 maps={} lifted={} switches_in_section={} mismatches={}",
+        "MEM-RESULT e4 maps={} switches_in_section={} mismatches={}",
         d.maps,
-        d.lifted,
         sw_in - sw0,
         bad
     );
     expect(
-        "E4: map under a preempt guard, mirror lifted, mapping correct, no kernelet switch",
-        d.maps == 1 && d.lifted == 1 && sw_in == sw0 && bad == 0,
-        format_args!(
-            "(lifted {}, switches {}, mismatches {})",
-            d.lifted,
-            sw_in - sw0,
-            bad
-        ),
+        "E4: map under a preempt guard, mapping correct, no kernelet switch",
+        d.maps == 1 && sw_in == sw0 && bad == 0,
+        format_args!("(switches {}, mismatches {})", sw_in - sw0, bad),
     );
     unmap_pages(&t.space, REGION_Q, 1);
     drop(f);
@@ -937,6 +1001,7 @@ fn func_main() {
     unmap_pages(&t.space, REGION_W, n);
     drop(frames);
     check_lazy_copy(&t.space);
+    check_irq_activation(&t.space);
     check_deferred_ticks();
 }
 
@@ -1002,11 +1067,10 @@ fn r2_main() {
     let unmapped = unmap_pages(&space, REGION_Q, 1);
     expect(
         "E5: host sleep while holding a guest spin lock",
-        d.maps == 1 && d.lifted == 1 && sw0 == sw1 && unmapped == 1,
+        d.maps == 1 && sw0 == sw1 && unmapped == 1,
         format_args!(
-            "maps={} lifted={} switches={} unmapped={}",
+            "maps={} switches={} unmapped={}",
             d.maps,
-            d.lifted,
             sw1 - sw0,
             unmapped
         ),

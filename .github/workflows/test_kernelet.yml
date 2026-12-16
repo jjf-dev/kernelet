@@ -9,36 +9,56 @@ permissions:
   contents: read
 
 jobs:
-  test_kernelet:
+  # Job containers start before checkout. Resolve the pin from the revision under test.
+  image:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    outputs:
+      ref: ${{ steps.pin.outputs.ref }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Make space for the development image and guest kernel
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup
-          df -h /
-      - name: Pull the published development image
-        run: |
-          image=$(cat kernelet/DOCKER_IMAGE)
-          docker pull --platform linux/amd64 "$image"
-          echo "IMAGE=$image" >> "$GITHUB_ENV"
-      - name: Test kernels, the runkl developer guide and all Dockerfile demos offline
-        run: |
-          docker run --rm --privileged --pull never --network none \
-            --volume "$GITHUB_WORKSPACE:/asterinas" --workdir /asterinas/kernelet \
-            "$IMAGE" sh -ec 'make check-layout && make -C poc test && make test'
-      - name: Make container-created log directories readable
-        if: always()
-        run: |
-          # mktemp creates these directories as root with mode 0700 inside Docker.
-          # The artifact action runs as the host runner user and must enumerate them.
-          if [ -d kernelet/.build ]; then
-            sudo find kernelet/.build -mindepth 1 -maxdepth 1 -type d \
-              -name 'runkl-test.*' -exec chmod a+rx {} +
-          fi
+          sparse-checkout: kernelet/DOCKER_IMAGE
+          sparse-checkout-cone-mode: false
+      - name: Read the pinned development image
+        id: pin
+        run: echo "ref=$(cat kernelet/DOCKER_IMAGE)" >> "$GITHUB_OUTPUT"
+
+  test_kernelet:
+    needs: image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: ${{ needs.image.outputs.ref }}
+      options: --privileged
+      volumes:
+        - /usr/local/lib/android:/runner-tools/android
+        - /usr/share/dotnet:/runner-tools/dotnet
+        - /usr/local/.ghcup:/runner-tools/ghcup
+    env:
+      # Use the toolchain and Cargo cache installed in the development image.
+      HOME: /root
+    defaults:
+      run:
+        working-directory: kernelet
+        # Isolate test commands while checkout and artifact upload stay online.
+        shell: unshare --net sh -ec "ip link set lo up && exec sh -e {0}"
+    steps:
+      - name: Free disk space
+        working-directory: .
+        shell: sh
+        run: rm -rf /runner-tools/android/* /runner-tools/dotnet/* /runner-tools/ghcup/*
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check directory layout and script help
+        run: make check-layout
+      - name: Check the benchmark Linux configuration
+        run: make benchmark-linux-config
+      - name: Test the proof-of-concept kernels
+        run: make -C poc test
+      - name: Test Asterinas, runkl and the Dockerfile demos
+        run: make test
       - name: Save test logs
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

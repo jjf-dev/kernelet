@@ -233,7 +233,7 @@ run_benchmark() {
     )
     if [[ "$platform" != "tdx" ]]; then
         linux_cmd_arr+=(
-            -cpu Icelake-Server,-pcid,+x2apic
+            -cpu "${BENCHMARK_QEMU_CPU:-Icelake-Server,-pcid,+x2apic}"
         )
     else
         linux_cmd_arr+=(

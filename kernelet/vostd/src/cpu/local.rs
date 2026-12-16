@@ -8,11 +8,8 @@
 //! processor, so vOSTD keeps one slot per virtual CPU in an ordinary array and
 //! indexes it by [`CpuId::current_racy`]. The macro surface is real OSTD's.
 //!
-//! The one CPU-local word that *must* be updated with a single instruction —
-//! OSTD's preemption word, which a virtual interrupt may interrupt and which the
-//! endovisor reads — does not live here. It lives in the vCPU record and
-//! `task::preempt::cpu_local` updates it the way real OSTD does, with one
-//! read-modify-write instruction.
+//! The guest preemption word lives in the vCPU record. Its count and
+//! reschedule bit share a word, so each update uses one instruction.
 
 use core::cell::UnsafeCell;
 
@@ -76,11 +73,13 @@ impl<T: Copy> CpuLocalCell<T> {
 
     #[inline(always)]
     fn with_slot<R>(&self, f: impl FnOnce(*mut T) -> R) -> R {
-        use crate::task::{preempt::cpu_local::IrqDelivery, DisabledPreemptGuard};
-        let _pin = DisabledPreemptGuard::new(IrqDelivery::Defer);
-        let index = CpuId::current_racy().as_usize();
-        // SAFETY: the guard pins the caller until the slot access completes.
-        f(unsafe { (self.slots.get() as *mut T).add(index) })
+        // A generic copy can span several instructions. Exclude local IRQ
+        // handlers as well as guest migration until the copy is complete.
+        crate::task::preempt::cpu_local::with_irqs_masked(|| {
+            let index = CpuId::current_racy().as_usize();
+            // SAFETY: This vCPU owns the slot and cannot be reentered.
+            f(unsafe { (self.slots.get() as *mut T).add(index) })
+        })
     }
 
     /// Reads this virtual CPU's copy.
@@ -110,8 +109,8 @@ impl<T: Copy> CpuLocalCell<T> {
     }
 
     fn update(&self, f: impl FnOnce(T) -> T) {
-        let _guard = crate::irq::disable_local();
-        self.store(f(self.load()));
+        let guard = crate::irq::disable_local();
+        self.store_with(&guard, f(self.load_with(&guard)));
     }
 
     /// Adds to the current vCPU's value.

@@ -22,13 +22,15 @@ class KernelBuildTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.work = self.root / "work"
         self.work.mkdir()
-        self.tree = self.work / "linux-6.12"
+        version = (builder.ROOT / "linux/version").read_text().strip()
+        self.tree = self.work / f"linux-{version}"
         for name in ("Makefile", "linux/cache.py", "linux/check-config.py", "linux/config.fragment",
                      "linux/runkl.config.fragment", "linux/patches/hooks.patch", "endovisor/Makefile",
                      "endovisor/kernelet.h", "endovisor/uapi/endovisor.h", "endovisor/main.c"):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
+        (self.root / "linux/version").write_text(version + "\n")
         self.calls = []
         self.fail = None
         real_run = subprocess.run

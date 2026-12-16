@@ -19,4 +19,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-kernelet-book
-      - run: make -C kernelet/book check build
+      - name: Check the book
+        run: make -C kernelet/book check
+      - name: Build the book
+        run: make -C kernelet/book build

@@ -9,6 +9,9 @@ of an image: set_memory_ro and set_memory_rox protect the shared PIE mappings,
 set_memory_rw makes private data writable and restores direct-map permissions
 before backing pages are freed, and modules_disabled is checked at registration.
 
+Limit the additional FPU and memory-encryption symbols to endovisor.
+Let it allocate LSM-labelled inodes on its private space mount.
+
 Signed-off-by: kernelet-in-Linux prototype <none@example.com>
 ---
 --- /dev/null
@@ -88,7 +91,7 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  struct cfs_rq;
  struct fs_struct;
  struct futex_pi_state;
-@@ -1174,6 +1175,11 @@
+@@ -1213,6 +1214,11 @@
  	struct seccomp			seccomp;
  	struct syscall_user_dispatch	syscall_dispatch;
  
@@ -120,7 +123,7 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  #include <asm/thread_info.h>
 --- a/include/linux/entry-common.h
 +++ b/include/linux/entry-common.h
-@@ -41,12 +41,19 @@
+@@ -42,12 +42,19 @@
  # define ARCH_SYSCALL_WORK_EXIT		(0)
  #endif
  
@@ -198,12 +201,12 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
 +		}
 +#endif
 +
- 		if (ti_work & _TIF_NEED_RESCHED)
+ 		if (ti_work & (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY))
  			schedule();
  
 --- a/kernel/fork.c
 +++ b/kernel/fork.c
-@@ -96,6 +96,7 @@
+@@ -95,6 +95,7 @@
  #include <linux/thread_info.h>
  #include <linux/stackleak.h>
  #include <linux/kasan.h>
@@ -211,7 +214,7 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  #include <linux/scs.h>
  #include <linux/io_uring.h>
  #include <linux/bpf.h>
-@@ -1337,6 +1338,86 @@
+@@ -1110,6 +1111,86 @@
  }
  EXPORT_SYMBOL_IF_KUNIT(mm_alloc);
  
@@ -298,7 +301,7 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  static inline void __mmput(struct mm_struct *mm)
  {
  	VM_BUG_ON(atomic_read(&mm->mm_users));
-@@ -2892,6 +2973,10 @@
+@@ -2705,6 +2786,10 @@
  }
  #endif
  
@@ -311,7 +314,7 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  SYSCALL_DEFINE5(clone, unsigned long, clone_flags, unsigned long, newsp,
 --- a/arch/x86/mm/tlb.c
 +++ b/arch/x86/mm/tlb.c
-@@ -1033,6 +1033,9 @@
+@@ -1461,6 +1461,9 @@
  	put_cpu();
  	mmu_notifier_arch_invalidate_secondary_tlbs(mm, start, end);
  }
@@ -319,11 +322,11 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
 +EXPORT_SYMBOL_GPL(flush_tlb_mm_range);
 +#endif
  
- 
  static void do_flush_tlb_all(void *info)
+ {
 --- a/init/Kconfig
 +++ b/init/Kconfig
-@@ -1992,6 +1992,20 @@
+@@ -2083,6 +2083,20 @@
  
  source "kernel/Kconfig.kexec"
  
@@ -346,18 +349,28 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  source "arch/Kconfig"
 --- a/arch/x86/mm/pat/set_memory.c
 +++ b/arch/x86/mm/pat/set_memory.c
-@@ -2116,0 +2117 @@
+@@ -2322,6 +2322,7 @@
+ {
+ 	return change_page_attr_clear(&addr, numpages, __pgprot(_PAGE_RW | _PAGE_DIRTY), 0);
+ }
 +EXPORT_SYMBOL_GPL(set_memory_ro);
-@@ -2124,6 +2125,7 @@
  
- 	return change_page_attr_clear(&addr, numpages, clr, 0);
+ int set_memory_rox(unsigned long addr, int numpages)
+ {
+@@ -2333,11 +2334,13 @@
+ 	return change_page_attr_set_clr(&addr, numpages, __pgprot(0), clr, 0,
+ 					CPA_COLLAPSE, NULL);
  }
 +EXPORT_SYMBOL_GPL(set_memory_rox);
  
  int set_memory_rw(unsigned long addr, int numpages)
  {
-@@ -2131,0 +2134 @@
+ 	return change_page_attr_set(&addr, numpages, __pgprot(_PAGE_RW), 0);
+ }
 +EXPORT_SYMBOL_GPL(set_memory_rw);
+ 
+ int set_memory_np(unsigned long addr, int numpages)
+ {
 --- a/kernel/module/main.c
 +++ b/kernel/module/main.c
 @@ -128,6 +128,7 @@
@@ -368,3 +381,41 @@ Signed-off-by: kernelet-in-Linux prototype <none@example.com>
  
  /* Waiting for a module to finish initializing? */
  static DECLARE_WAIT_QUEUE_HEAD(module_wq);
+--- a/arch/x86/kernel/fpu/init.c
++++ b/arch/x86/kernel/fpu/init.c
+@@ -99,6 +99,9 @@
+  * Boot time FPU feature detection code:
+  */
+ unsigned int mxcsr_feature_mask __ro_after_init = 0xffffffffu;
++#ifdef CONFIG_KERNELET
++EXPORT_SYMBOL_GPL_FOR_MODULES(mxcsr_feature_mask, "endovisor");
++#endif
+ 
+ static void __init fpu__init_system_mxcsr(void)
+ {
+--- a/arch/x86/coco/core.c
++++ b/arch/x86/coco/core.c
+@@ -21,6 +21,9 @@
+ SYM_PIC_ALIAS(cc_vendor);
+ u64 cc_mask __ro_after_init;
+ SYM_PIC_ALIAS(cc_mask);
++#ifdef CONFIG_KERNELET
++EXPORT_SYMBOL_GPL_FOR_MODULES(cc_mask, "endovisor");
++#endif
+ 
+ static struct cc_attr_flags {
+ 	__u64 host_sev_snp	: 1,
+--- a/fs/anon_inodes.c
++++ b/fs/anon_inodes.c
+@@ -129,7 +129,11 @@
+ 	}
+ 	return inode;
+ }
++#ifdef CONFIG_KERNELET
++EXPORT_SYMBOL_GPL_FOR_MODULES(anon_inode_make_secure_inode, "kvm,endovisor");
++#else
+ EXPORT_SYMBOL_GPL_FOR_MODULES(anon_inode_make_secure_inode, "kvm");
++#endif
+ 
+ static struct file *__anon_inode_getfile(const char *name,
+ 					 const struct file_operations *fops,

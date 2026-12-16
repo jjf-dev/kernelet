@@ -4,19 +4,9 @@
 //! seconds inside one OSTD task, without a single system call, allocation or
 //! other voluntary preemption point.
 //!
-//! On a Linux that preempts kernel code that is all it takes to be scheduled
-//! away. On a Linux that does not — `preempt=none`, `preempt=voluntary`, or a
-//! kernel built without `CONFIG_PREEMPTION` — nothing in this computation will
-//! ever give the CPU back, and whatever else is pinned to that CPU starves. The
-//! endovisor's watch timer is what fixes that, and this kernel is how the fix
-//! is measured.
-//!
-//! The computation is eight parallel xorshift64 lanes folded into one LCG
-//! accumulator. Ten live `u64`s keep most of the general registers busy, which
-//! is the point: the yield stub has to restore all of them, and the flags, or the
-//! checksum will come out wrong. The same computation is done in user space by
-//! the runtime, so the answer is checked against an independent implementation
-//! as well as against the run with the tick turned off.
+//! The guest holds a preemption guard for the entire mixer. Linux must
+//! still run a competitor on the same CPU. The competitor computes the same
+//! checksum independently to catch register corruption on interrupt return.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -169,7 +159,12 @@ fn handle_syscall(user_context: &mut UserContext) {
                 "yield: computing {} rounds inside the kernelet, no preemption point",
                 ROUNDS
             );
+            let guard = disable_preempt();
+            let before = ostd::klet::stolen_ns();
             let sum = mix(ROUNDS);
+            let stolen = ostd::klet::stolen_ns() - before;
+            drop(guard);
+            println!("yield: stolen_ns={}", stolen);
             println!("yield: checksum {:#018x} after {} rounds", sum, ROUNDS);
             user_context.set_rax(0);
         }

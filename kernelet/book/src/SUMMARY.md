@@ -6,6 +6,7 @@
 
 - [Kernelets on Linux](introduction/README.md)
 - [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md)
+- [Threat model and trust boundaries](introduction/threat-model.md)
 - [The first kernel we will run](introduction/the-first-kernel-we-will-run.md)
 
 # Design

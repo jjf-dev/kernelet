@@ -94,9 +94,10 @@ def copy_if_changed(source, destination):
 
 
 def build(work):
-    tree = work / "linux-6.12"
+    version = (ROOT / "linux/version").read_text().strip()
+    tree = work / f"linux-{version}"
     fragment = ROOT / "linux/runkl.config.fragment"
-    args = argparse.Namespace(version="6.12", arch=os.environ.get("ARCH", "x86_64"),
+    args = argparse.Namespace(version=version, arch=os.environ.get("ARCH", "x86_64"),
                               fragment=fragment, patches=ROOT / "linux/patches")
     common = {"environment": environment(), "tools": tool_files(),
               "scripts": contents([ROOT / "Makefile", Path(__file__), Path(__file__).with_suffix(".sh"),

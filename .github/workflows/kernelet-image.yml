@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   check-release:
-    if: github.repository == 'asterinas/kernelet-prototype'
+    if: github.repository == 'TongmingLAIC/kernelet'
     runs-on: ubuntu-24.04
     permissions:
       pull-requests: read
@@ -39,19 +39,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Make space for the base image and guest kernel
-        run: |
-          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /usr/local/.ghcup
-          df -h /
+      - name: Free disk space
+        uses: endersonmenezes/free-disk-space@7901478139cff6e9d44df5972fd8ab8fcade4db1 # v3
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
 
       - name: Build the release image
         run: kernelet/tools/docker/build-ci-image.sh "$IMAGE"
 
-      - name: Publish to Docker Hub
+      - name: Log in to Docker Hub
         env:
           DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           printf '%s' "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
-          docker push "$IMAGE"
-          docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish to Docker Hub
+        run: docker push "$IMAGE"
+
+      - name: Record the published digest
+        run: docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE" >> "$GITHUB_STEP_SUMMARY"

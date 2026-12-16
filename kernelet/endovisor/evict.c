@@ -122,8 +122,8 @@ int klet_evict_init(void)
 	{
 		struct hrtimer *timer = per_cpu_ptr(&klet_sweep_timer, cpu);
 
-		hrtimer_init(timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL_HARD);
-		timer->function = klet_sweep;
+		hrtimer_setup(timer, klet_sweep, CLOCK_MONOTONIC,
+			      HRTIMER_MODE_REL_HARD);
 	}
 	klet_sweep_ready = true;
 	return 0;

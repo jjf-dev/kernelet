@@ -2,7 +2,14 @@
 
 //! The paging system of x86-64, and what this virtual CPU has activated.
 
-use crate::mm::{Paddr, PagingConstsTrait, PagingLevel};
+use core::sync::atomic::Ordering;
+
+use crate::{
+    abi,
+    mm::{Paddr, PagingConstsTrait, PagingLevel},
+    task::preempt::cpu_local::with_irqs_masked,
+    vcpu,
+};
 
 /// The constants of the 4-level x86-64 paging system.
 #[derive(Clone, Debug)]
@@ -17,14 +24,24 @@ impl PagingConstsTrait for PagingConsts {
     const VA_SIGN_EXT: bool = true;
 }
 
-/// Returns what this virtual CPU has activated: the id of a `VmSpace`, or 0.
-///
-/// Per virtual CPU, exactly as real OSTD's `current_page_table_paddr()` is per
-/// processor: a plain read of the vCPU record, which the activate service wrote.
-pub(crate) fn current_page_table_paddr() -> Paddr {
-    if !crate::vcpu::is_up() {
-        return 0;
+/// Keep the vCPU lookup and any access to its space record together. An
+/// upcall can switch spaces and release the previous id for reuse.
+fn with_current_space<R>(f: impl FnOnce(u64) -> R) -> R {
+    if !vcpu::is_up() {
+        return f(0);
     }
-    // SAFETY: the field belongs to this vCPU's record.
-    unsafe { core::ptr::read_volatile(crate::vcpu::vrec().space.get()) as Paddr }
+    with_irqs_masked(|| {
+        // SAFETY: this vCPU cannot run vm_activate while IRQs are masked.
+        f(unsafe { core::ptr::read_volatile(vcpu::vrec().space.get()) })
+    })
+}
+
+pub(crate) fn is_current_space(id: u64) -> bool {
+    with_current_space(|current| current == id)
+}
+
+pub(crate) fn root_is_active(root: Paddr) -> bool {
+    with_current_space(|id| {
+        id != 0 && abi::space_rec(id).root_paddr.load(Ordering::Relaxed) as Paddr == root
+    })
 }

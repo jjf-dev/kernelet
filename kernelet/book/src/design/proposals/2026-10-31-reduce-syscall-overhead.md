@@ -14,9 +14,9 @@ A prototype system call whose handler only returns a constant takes 125.1 ns, co
 
 A prototype system call whose handler only returns a constant takes 125.1 ns, compared with 56.4 ns for native `getpid`. The difference is 68.7 ns.
 
-### Background: one system call today
+### One system call in the measured prototype
 
-The figure traces one prototype system call, with step numbers from the timing table. The [appendix](#appendix-the-prototypes-mechanisms) explains the mechanisms.
+The 125.1 ns baseline includes the cost of mirroring guest preemption state into Linux. The figure traces one call in that configuration, with step numbers from the timing table. The [appendix](#appendix-the-prototypes-mechanisms) explains the mechanisms.
 
 ```mermaid
 sequenceDiagram
@@ -98,7 +98,7 @@ Linux gives each task a kernel stack and saves user registers there in `pt_regs`
 - **Event ordering (part of step 8).** `user_run` publishes `KLET_USER`, then checks for pending virtual interrupts. A full memory barrier (`lock addl`) orders these steps. This design sets Linux's notification flag for each virtual interrupt in any carrier state, removing the check and barrier from `user_run`.
 - **Build settings (steps 6b and 7a).** The prototype builds the image as a shared library. Calls between crates then go through the global offset table, and integer-overflow checks stay on. The `release-lto` profile makes a position-independent executable with direct calls and no overflow checks.
 - **Service-table call (step 7b, 7.3 ns).** The image permits only relative relocations and no imported symbols ([The endovisor UAPI](../the-endovisor-uapi.md)). The kernelet therefore calls `user_run` through a service table, with two dependent loads and an indirect jump. This design keeps this call.
-- **The mirror and watch timer.** This design keeps both; their optimization is outside its scope.
+- **The mirror and watch timer.** The experiment leaves both mechanisms unchanged.
 
 ## Proposed change
 
@@ -501,4 +501,4 @@ A tenant system call uses these prototype mechanisms.
 - **Service table.** The kernelet image imports no host symbols. It calls the endovisor only through a function-pointer table received at startup. The `user_run` entry enters user mode ([The kernelet ABI](../the-kernelet-abi.md)).
 - **Virtual CPU record.** One shared record per virtual CPU, holding pending virtual interrupts and the address space last activated with `vm_activate`. Each tenant process has its own address space, a Linux `mm`. The carrier switches to the activated space before returning to user mode ([Tasks and virtual CPUs](../tasks-and-virtual-cpus.md), [Tenant memory on Linux's page tables](../tenant-memory-on-linux-page-tables.md)).
 - **Virtual interrupts.** A kernelet timer tick or request from another virtual CPU. The endovisor sets a pending bit, then checks whether the carrier is in or entering user mode and notifies Linux if so. Before checking pending events, `user_run` publishes `KLET_USER`. Memory barriers order both sequences, so an interrupt raised during this handoff is either seen by `user_run` or causes a Linux notification. Linux clears the notification flag before calling the resume hook, preserving notifications raised during the hook ([Virtual interrupts](../virtual-interrupts.md)).
-- **The mirror and watch timer.** The prototype uses these mechanisms to coordinate with Linux's scheduler; the timer also delivers virtual timer ticks. Their implementation is described in [Sharing a processor politely](../sharing-a-processor-politely.md).
+- **The mirror and watch timer.** The measured prototype mirrors guest preemption state into Linux and uses the watch timer to deliver virtual ticks. In the [current design](../sharing-a-processor-politely.md), guest preemption guards affect only guest scheduling.

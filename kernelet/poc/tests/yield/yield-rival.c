@@ -9,7 +9,7 @@
  *    starves and the independent reference for the checksum. If kernelet code
  *    cannot be preempted, the competitor prints nothing at all while the
  *    kernelet computes, and the gap in its timestamps is the stall. If the
- *    watch timer works, it keeps printing, and its final checksum is
+ *    host preempts the carrier, it keeps printing, and its final checksum is
  *    bit-identical to the kernelet's.
  *  - `yield-rival prodder`: the grace-period prodder, on CPU 1, until it is
  *    killed.
@@ -83,9 +83,11 @@ static void pin_to(int cpu)
 
 	CPU_ZERO(&set);
 	CPU_SET(cpu, &set);
-	if (sched_setaffinity(0, sizeof(set), &set) != 0)
+	if (sched_setaffinity(0, sizeof(set), &set) != 0) {
 		outf("RUN-YIELD: sched_setaffinity(cpu %d) failed: %s\n", cpu,
 		     strerror(errno));
+		_exit(EXIT_FAILURE);
+	}
 }
 
 /*

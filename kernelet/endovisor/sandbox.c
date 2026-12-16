@@ -781,7 +781,6 @@ int klet_sandbox_start(struct klet_inst *inst)
 	inst->boot.fpu_area_align = XSAVE_ALIGNMENT;
 	inst->boot.tsc_khz = tsc_khz;
 	get_random_bytes(inst->boot.rng_seed, sizeof(inst->boot.rng_seed));
-	inst->boot.mirror_preempt = klet_mirror ? 1 : 0;
 	inst->boot.image_text_lo = inst->text_lo;
 	inst->boot.image_text_hi = inst->text_hi;
 	inst->boot.pgtable_levels = pgtable_l5_enabled() ? 5 : 4;
@@ -904,29 +903,13 @@ static void klet_fold_counters(struct klet_inst *inst)
 	atomic_t *from = (atomic_t *)&inst->n, *to = (atomic_t *)&t->n;
 	atomic64_t *mfrom = (atomic64_t *)inst->mem_stats,
 		   *mto = (atomic64_t *)&t->mem;
-	unsigned int i, f;
+	unsigned int i;
 
 	for (i = 0; i < sizeof(inst->n) / sizeof(atomic_t); i++)
 		atomic_add(atomic_read(&from[i]), &to[i]);
 	if (mfrom)
 		for (i = 0; i < sizeof(t->mem) / sizeof(atomic64_t); i++)
 			atomic64_add(atomic64_read(&mfrom[i]), &mto[i]);
-	if (atomic_read(&inst->longest_defer_us) >
-	    atomic_read(&t->longest_defer_us))
-		atomic_set(&t->longest_defer_us,
-			   atomic_read(&inst->longest_defer_us));
-	if (atomic_read(&inst->longest_tick_gap_us) >
-	    atomic_read(&t->longest_tick_gap_us))
-		atomic_set(&t->longest_tick_gap_us,
-			   atomic_read(&inst->longest_tick_gap_us));
-	for (f = 0;
-	     f < min(atomic_read(&inst->forced_recorded), KLET_FORCED_RECORDS);
-	     f++) {
-		int j = atomic_inc_return(&t->forced_recorded) - 1;
-
-		if (j < KLET_FORCED_RECORDS)
-			t->forced_rec[j] = inst->forced_rec[f];
-	}
 	atomic64_add(atomic64_read(&inst->heap_allocs), &t->heap_allocs);
 	atomic64_add(atomic64_read(&inst->heap_frees), &t->heap_frees);
 	atomic64_add(atomic64_read(&inst->heap_reaped), &t->heap_reaped);

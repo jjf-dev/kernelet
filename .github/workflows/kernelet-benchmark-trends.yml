@@ -21,7 +21,7 @@ permissions:
 
 jobs:
   measure:
-    if: github.repository == 'asterinas/kernelet-prototype'
+    if: github.repository == 'TongmingLAIC/kernelet'
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 355
     env:
@@ -58,16 +58,8 @@ jobs:
         run: |
           test -c /dev/kvm
           base="$(cat kernelet/DOCKER_IMAGE)"
-          if [[ "$base" == *@sha256:* && "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$base" 2>/dev/null)" == linux/amd64 ]]; then
-            echo "Using cached benchmark base $base"
-          elif ! docker pull --platform linux/amd64 "$base"; then
-            echo "Retrying the benchmark base image pull in 5 seconds"
-            sleep 5
-            docker pull --platform linux/amd64 "$base"
-          fi
-          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
-          echo "BENCH_IMAGE_ID=$digest" >> "$GITHUB_ENV"
-          docker build --network host --build-arg "KERNELET_IMAGE=$digest" \
+          echo "BENCH_IMAGE_ID=$base" >> "$GITHUB_ENV"
+          docker build --network host --build-arg "KERNELET_IMAGE=$base" \
             --build-arg http_proxy --build-arg https_proxy --build-arg no_proxy \
             --build-arg HTTP_PROXY --build-arg HTTPS_PROXY --build-arg NO_PROXY \
             -f kernelet/test/benchmark/trends/Dockerfile -t "kernelet-bench:$GITHUB_RUN_ID" .
@@ -126,7 +118,7 @@ jobs:
 
   publish:
     needs: measure
-    if: ${{ !cancelled() && github.repository == 'asterinas/kernelet-prototype' }}
+    if: ${{ !cancelled() && github.repository == 'TongmingLAIC/kernelet' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -139,9 +131,10 @@ jobs:
           # Publish every branch with the current dashboard generator.
           ref: main
           persist-credentials: false
+      - name: Download the benchmark record
+        run: gh run download "$GITHUB_RUN_ID" --name benchmark-record --dir "$RUNNER_TEMP/record"
       - name: Append the checkpoint to benchmark-data
         run: |
-          gh run download "$GITHUB_RUN_ID" --name benchmark-record --dir "$RUNNER_TEMP/record"
           gh auth setup-git
           python3 kernelet/test/benchmark/trends/publish.py "https://github.com/$GITHUB_REPOSITORY.git" "$RUNNER_TEMP/record/run.json"
       - name: Refresh the shared Pages site from main

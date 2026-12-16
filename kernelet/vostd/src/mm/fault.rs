@@ -31,7 +31,7 @@ impl Fault {
         let Some(handler) = HANDLER.get() else {
             return false;
         };
-        if !super::VmSpace::root_is_active(self.root) {
+        if !crate::arch::mm::root_is_active(self.root) {
             return false;
         }
         let mut flags = PageFaultErrorCode::from_bits_truncate(0);

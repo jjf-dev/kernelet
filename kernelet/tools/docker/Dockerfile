@@ -72,8 +72,8 @@ RUN --mount=type=bind,source=kernelet/tools/find-busybox.sh,target=/tmp/find-bus
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-ADD --checksum=sha256:b1a2562be56e42afb3f8489d4c2a7ac472ac23098f1ef1c1e40da601f54625eb \
-    --chmod=0644 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz /opt/kernelet/linux/linux-6.12.tar.xz
+ADD --checksum=sha256:1a4be2fe6b5246aa4ac8987a8a4af34c42a8dd7d08b46ab48516bcc1befbcd83 \
+    --chmod=0644 https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.16.tar.xz /opt/kernelet/linux/linux-6.16.tar.xz
 ENV LINUX_MIRROR=file:///opt/kernelet/linux
 
 COPY kernelet/Makefile /opt/kernelet-build/Makefile

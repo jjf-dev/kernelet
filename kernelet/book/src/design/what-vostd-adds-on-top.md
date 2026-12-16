@@ -196,7 +196,7 @@ A contended cursor sleeps rather than spins, because the lock's holder may itsel
 
 The slow path is a futex, Linux's "sleep only if this word still holds this value" primitive. It is rebuilt for carriers because Linux's futex keys on a user address in the caller's address space and this word lives in kernel memory. A waiter sets the `WAITERS` bit and calls `vm_wait(space, word, expected)`; the endovisor takes the space's wait-queue lock, reads the word, returns at once if it no longer equals `expected`, and otherwise puts the carrier to sleep, killably. A releasing cursor clears the bit with one atomic read-modify-write and, if it was set and no reader remains, calls `vm_wake`, which wakes every waiter under the same lock.
 
-No wake-up can be lost, by the argument chapter 11 made for `vcpu_idle`: one side marks, then checks; the other changes, then checks the mark; so one of the two always sees the other. Here the mark is the `WAITERS` bit, the check is the read under the lock, and the change is the single read-modify-write on release.
+No wake-up can be lost, by the same argument as for [`vcpu_idle`](tasks-and-virtual-cpus.md#idling): one side marks, then checks; the other changes, then checks the mark; so one of the two always sees the other. Here the mark is the `WAITERS` bit, the check is the read under the lock, and the change is the single read-modify-write on release.
 
 A cursor that waits behind a sleeping lock holder sleeps too, and takes the lock after the release without a single kernelet task switch: `make -C poc mem-conc` has one virtual CPU hold a cursor while its `vm_map` sleeps (a test hook makes it), and the other virtual CPU's cursor on the same region sleeps in `vm_wait` and takes the lock after the release.
 
@@ -236,7 +236,9 @@ A tenant access to a withheld page faults as an absent page does, and the kernel
 
 ## A space that is dropped at the wrong moment
 
-The last reference to a `VmSpace` can be dropped with virtual interrupts off, where `Drop` may do nothing that may sleep, yet `vm_destroy` sleeps. The drop can come from `activate`, which keeps one reference per virtual CPU to the space active there and drops the previous one's when a new space is activated. A full kernel proper, such as Asterinas's, activates with virtual interrupts off, from the handler it runs right after a task switch, so that drop can be the last; the test kernels of this book activate from `main`, but vOSTD is not written for them alone.
+Each vCPU owns one `Arc<VmSpace>` for its active space. With local virtual interrupts masked, `activate` records the new space in the endovisor before replacing that reference. A task switch or a virtual interrupt can therefore drop the last reference with interrupts off, where `Drop` cannot sleep. Yet `vm_destroy` sleeps.
+
+A guest preemption guard alone lets an interrupt change that selection. To check whether a user-copy fault belongs to the active space, vOSTD briefly masks local virtual interrupts while reading the space id and its page-table root. The check borrows no pointer from the vCPU's `Arc` and ends before the fault handler runs.
 
 A helper task to do the work later is not available. A task spawned before the kernel proper calls `inject_scheduler` would make OSTD install its default scheduler, and the injection would then fail. A task spawned afterwards is never run by a kernel proper like Asterinas's, whose scheduler enqueues only its own threads; a kernel proper that did accept it would still schedule it by its own policy, at no moment vOSTD can choose, so a busy higher-priority task could hold the frames and the Linux address space indefinitely.
 
@@ -281,7 +283,7 @@ fn destroy(mut node: Node) {
 
 Linux may put a carrier to sleep in a memory service while the caller holds a guest spin lock or preemption guard. For example, a TCP copy can touch a cold user page while holding its socket locks. vOSTD leaves the page-table read section, checks that the address space is active and calls the guest fault handler. The handler can install the page through `vm_map`, and the ordinary TCP copy resumes. Asterinas still honors an explicit request to disable fault handling.
 
-The service prologue lifts the carrier's mirrored Linux preemption count and restores it on return. Throughout a host sleep the guest keeps its guards and resumes the same task on the same virtual CPU. Other virtual CPUs can wait longer for a lock, and pending virtual interrupts can be delayed while the carrier sleeps. The guest scheduler's atomic-mode checks still apply to attempts to block or switch guest tasks.
+A guest guard leaves Linux's preemption state unchanged, so Linux can sleep in the service under its usual rules. Throughout a host sleep the guest keeps its guards and resumes the same task on the same virtual CPU. Other virtual CPUs can wait longer for a lock, and pending virtual interrupts can be delayed while the carrier sleeps. The guest scheduler's atomic-mode checks still apply to attempts to block or switch guest tasks.
 
 Sleeping memory services require virtual interrupts to be enabled. This condition also applies when the caller chose a spin lock that masks interrupts. The guest enters idle or user mode only after releasing its spin locks. Deferred address-space destruction waits until the caller has released its guards and enabled interrupts.
 

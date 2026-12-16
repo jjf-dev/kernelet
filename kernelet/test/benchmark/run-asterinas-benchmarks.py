@@ -16,9 +16,6 @@ from pathlib import Path
 KERNELET = Path(__file__).resolve().parents[2]
 BENCHMARKS = KERNELET.parent / "test/initramfs/src/benchmark"
 BLOCKLIST = KERNELET / "test/benchmark/benchmark-blocklist.yaml"
-# The copy workloads allocate source and destination buffers together.
-DEFAULT_GRANT_MIB = 1024
-COPY_GRANT_MIB = {"lmbench/ramfs_copy_files_bw": 2048, "lmbench/mem_copy_bw": 2048}
 NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 
 
@@ -51,6 +48,27 @@ def measurements(specs, log):
             for name, spec in specs.items()}
 
 
+def benchmark_settings(name, cpus):
+    cpu, machine, outer_cpus, memory, grant = subprocess.check_output(
+        ["make", "-s", "--no-print-directory", "-C", KERNELET,
+         f"BENCHMARK={name}", f"SMP={cpus}", "print-asterinas-config"],
+        text=True,
+    ).splitlines()
+    return {
+        "vcpus": cpus, "memory_mib": int(grant),
+        "outer_cpu": cpu, "outer_machine": machine, "outer_vcpus": int(outer_cpus),
+        "outer_memory_mib": int(memory[:-1]) * 1024 if memory.endswith("G") else int(memory.removesuffix("M")),
+    }
+
+
+def benchmark_command(name, cpus, run, serial):
+    return [
+        "make", "-s", "-C", str(KERNELET), "asterinas",
+        "AUTO_TEST=none", "ASTER_COMMAND=", f"BENCHMARK={name}", f"SMP={cpus}",
+        f"ASTER_NATIVE_RUN={run}", f"ASTER_NATIVE_SERIAL={serial}",
+    ]
+
+
 def run_benchmark(name, directory, run):
     import yaml
 
@@ -61,20 +79,15 @@ def run_benchmark(name, directory, run):
         raise ValueError(f"missing metric definitions for {name}")
     specs = {file.stem: yaml.safe_load(file.read_text()) for file in files}
     cpus = max(spec.get("runtime_config", {}).get("smp", 1) for spec in specs.values())
-    grant = COPY_GRANT_MIB.get(name, DEFAULT_GRANT_MIB)
+    settings = benchmark_settings(name, cpus)
     serial = run / "serial.log"
     digest = run / "archive.sha256"
     digest.unlink(missing_ok=True)
     serial.unlink(missing_ok=True)
-    command = [
-        "make", "-s", "-C", str(KERNELET), "asterinas",
-        "AUTO_TEST=none", "ASTER_COMMAND=", f"BENCHMARK={name}",
-        f"SMP={cpus}", f"ASTER_MEMORY_MIB={grant}", "ASTER_HOST_MEMORY=4G",
-        f"ASTER_NATIVE_RUN={run}", f"ASTER_NATIVE_SERIAL={serial}",
-    ]
+    command = benchmark_command(name, cpus, run, serial)
     with (run / "run.log").open("w") as log:
         rc = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
-    record = {"status": "failed", "vcpus": cpus, "memory_mib": grant}
+    record = {"status": "failed", **settings}
     if digest.exists():
         words = digest.read_text().split()
         if words and re.fullmatch("[a-f0-9]{64}", words[0]):

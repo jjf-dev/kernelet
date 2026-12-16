@@ -17,6 +17,7 @@ path = "src/lib.rs"
 
 [features]
 require-stable-tsc = []
+track-idle-calls = []
 
 [dependencies]
 gimli = { version = "0.28", default-features = false, features = ["read-core"] }

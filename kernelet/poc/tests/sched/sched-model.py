@@ -165,6 +165,21 @@ def main(path):
         sleeping.discard(nxt)
         current[v] = (nxt, s["ms"], s["ticks"])
 
+    # Both CPU-bound tenants must lose a slice to each other without yielding.
+    user_groups = {}
+    for tid, task in tasks.items():
+        if task["kind"] == "user" and task["pin"] >= 0:
+            user_groups.setdefault((task["pin"], task["prio"]), []).append(tid)
+    pairs = [group for group in user_groups.values() if len(group) == 2]
+    if len(pairs) != 1:
+        fail("user preemption", "expected one pair of equal-priority users on the same vCPU")
+    else:
+        a, b = pairs[0]
+        for prev, nxt in ((a, b), (b, a)):
+            if not any(s["prev"] == prev and s["next"] == nxt and s["reason"] == "tick"
+                       for s in switches):
+                fail("user preemption", "no timer switch from t%d to t%d" % (prev, nxt))
+
     # --- 5. a wake into a more urgent level preempts within a tick --------
     if "wake_ticks=1" in text:
         if not wakes:

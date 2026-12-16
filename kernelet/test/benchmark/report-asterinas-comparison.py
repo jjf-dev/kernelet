@@ -196,8 +196,8 @@ def main():
                   "on each of the three systems.", ""]
     lines += [f"{len(counts)} workloads and {len(rows)} metrics. "
              "The table gives medians and raw ratios. The figures invert ratios for lower-is-better metrics. "
-             "The workload vCPU counts match. QEMU CPU models, memory sizes, and enclosing VM topology "
-             "differ across systems. Boot latency measures the guest’s uptime when the benchmark runs. "
+             "See the environment and per-workload records for CPU and memory settings. "
+             "Boot latency measures the guest’s uptime when the benchmark runs. "
              "Host staging and the enclosing VM’s boot are outside that interval. "
              f"[Environment](environment.json) · [Inventory](inventory.tsv) · [CSV]({csv_name})", ""]
     lines.extend(f"![Kernelet speedup, panel {i}]({name})\n" for i, name in enumerate(figures_list,1))

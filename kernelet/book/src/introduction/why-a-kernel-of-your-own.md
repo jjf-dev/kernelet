@@ -81,7 +81,7 @@ That covers corruption, and reads the program asks for. Side channels, by which 
 
 A kernelet reaches the host in only a few fixed ways, because its boundary is the language, not a hardware mode. What the kernel proper can call or refer to is only what is linked into its image: its own crates; Rust's `core`, `alloc` and `compiler_builtins`; the library crates it depends on; and vOSTD. The image calls no symbol of the host's. What vOSTD can ask of the host is a fixed list of functions, the **service table**, that it is handed when it starts. Besides those calls, vOSTD touches the host's memory only where the host hands it a place: the arguments it is started with; the memory its services hand it; a few words of the host's own; one shared record per virtual CPU (one of the fixed number of processors a kernelet is given) and per tenant address space; the tenant's page tables, which the host keeps; and the host's direct map, its mapping of all physical memory, through which vOSTD reaches the tenant's pages and must reach nothing else. The chapter on the kernelet ABI lists them.
 
-The language confines what a kernelet can touch, not how long it holds a processor. Keeping a kernelet from starving its neighbors is the host's job: the endovisor's per-processor timer takes a processor back even from kernelet code running in kernel mode. The kernel proper can hold that off only through vOSTD's guards, which the timer overrides after about two ticks. The chapters on virtual interrupts and on sharing a processor show how.
+The language confines what a kernelet can touch, not how long it holds a processor. Keeping a kernelet from starving its neighbors is the host's job. Linux can preempt a carrier directly under `preempt=full`. Under `none` and `voluntary`, the endovisor's per-processor timer supplies a scheduling point. Neither a preemption guard nor a virtual interrupt mask can hold Linux off. The chapters on virtual interrupts and on sharing a processor show how.
 
 ## What the book builds
 
@@ -108,12 +108,10 @@ These are used in one sense throughout the book.
 | **vOSTD** | the framework inside a kernelet: OSTD's interface with a different implementation underneath |
 | **service table** | the fixed list of host functions vOSTD may call; its only way to call the host |
 | **grant** | the physical memory a kernelet has been given, from which it maps its tenant's pages |
-| **virtual CPU** | one of the fixed number of processors a kernelet is given when it is created; the kernelet schedules its tasks on them as a kernel does on real processors (chapter 11) |
-| **carrier** | a Linux task (Linux's word for a thread) that carries one of a kernelet's virtual CPUs: Linux schedules the task, and the kernelet runs its own code and the tenant's programs on it (chapters 5 and 8) |
-| **kernelet runtime** | the host program that creates and configures sandboxes, as a container runtime does (chapter 5) |
-| **carrier event hooks** | the two functions Linux calls for a carrier, at a system call and on the way back to user mode, which is where a carrier enters and leaves kernelet code; the core of the one small patch to Linux (chapter 7) |
-
-A term with a chapter beside it is defined in full there.
+| **[virtual CPU](../design/tasks-and-virtual-cpus.md)** | one of the fixed number of processors a kernelet is given when it is created; the kernelet schedules its tasks on them as a kernel does on real processors |
+| **[carrier](../design/carriers.md)** | a Linux task (Linux's word for a thread) that carries one of a kernelet's virtual CPUs: Linux schedules the task, and the kernelet runs its own code and the tenant's programs on it |
+| **[kernelet runtime](../design/the-endovisor-uapi.md#the-holder-runtime)** | the host program that creates and configures sandboxes, as a container runtime does |
+| **[carrier event hooks](../design/carrier-hooks.md)** | the two functions Linux calls for a carrier, at a system call and on the way back to user mode, which is where a carrier enters and leaves kernelet code; the core of the one small patch to Linux |
 
 <div class="recap">
 

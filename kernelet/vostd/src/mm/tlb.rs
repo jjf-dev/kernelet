@@ -64,7 +64,7 @@ impl TlbFlushOp {
         } else {
             (self.start(), self.num_pages() * PAGE_SIZE)
         };
-        super::VmSpace::flush_active(start, len);
+        super::backend::Backend::flush_current(start, len);
     }
 
     fn is_all(&self) -> bool {

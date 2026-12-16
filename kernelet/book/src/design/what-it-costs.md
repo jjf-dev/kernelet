@@ -1,90 +1,92 @@
 # What it costs
 
-Every mechanism in this book has a price, and this chapter gives the handful of numbers that say whether the design is worth it. All of them were measured on the implementation, built from this repository, by `make -C poc bench` and `make -C poc hello`, except one figure from an earlier build, named where it appears. The numbers depend on the machine, so run `make -C poc bench` yourself and compare.
+Every mechanism in this book has a price, and this chapter gives the handful of numbers that say whether the design is worth it. Run `make -C poc hello` for the cost of a service call and `make -C poc bench` for the scheduling, fairness and memory measurements. The tables for the latter are in `.build/bench/*.table`.
 
-**Measured on:** a Linux 6.12 guest under QEMU with KVM, two processors and 512 MiB, on a host with an Intel Xeon E3-1270 v6 processor whose cycle counter runs at 3.79 GHz, so one cycle is 0.26 ns. The host was shared with other work, which shows in the worst cases. Unless a row says otherwise, a figure is the median over five boots of each boot's own median over its samples; the last column is the worst 99th percentile any boot reported.
+The commands use the kernel selected by `linux/version` (Linux 6.16). The tables below describe a Linux 6.12 run with `preempt=full` under QEMU/KVM, two virtual processors and 512 MiB of RAM. Running the commands with the default configuration produces a new set of measurements. The host reports an AMD EPYC 9335 and the guest's timestamp counter runs at 2,993,050 kHz. A cycle in these tables is one tick of that counter, about 0.334 ns. The task and memory tables report the median of five per-boot medians and the highest 99th percentile across those boots.
 
 ## The crossing
 
-The endovisor's stub times the crossing, an indirect function call plus two stack switches (chapter 9), at every sandbox's start. It times it with interrupts off, in seven rounds of 2,000 calls of a service that does nothing, and keeps the cheapest round, since the machine beneath the guest can take the processor away in the middle of one; the line is in every `make -C poc hello` log, and these three rows are from the one boot quoted in chapter 10.
+On the first log write, the endovisor times an empty service through the stub and [both stack switches](two-stacks.md#services-run-on-the-linux-stack). It also times just the service prologue and epilogue in a loop on the Linux stack. Each measurement takes the cheapest of seven rounds of 2,000 iterations with interrupts off. These three rows come from the `make -C poc hello` boot in the [Hello World boot log](into-user-mode-and-back.md#hello-world).
 
 | | cycles |
 |---|---|
-| the service body alone, called directly | 24 |
-| the same through the service stub, both stack switches included | 36 |
-| a 64-byte heap allocation and its free, `mem_alloc` and `mem_free` together | 449 |
+| the service prologue and epilogue in a loop | 0 |
+| an empty service through the stub, both stack switches included | 8 |
+| a 64-byte heap allocation and its free, `mem_alloc` and `mem_free` together | 277 |
 
-So the stack switches cost about ten cycles a call, a few nanoseconds; the two figures move by several cycles from boot to boot, and their difference with them.
+The endovisor divides each round's elapsed ticks by 2,000 using integer division. A reported zero means the round averaged less than one tick per iteration. The eight ticks include the call and service dispatch, so this measurement cannot isolate the two stack switches.
 
-The heap pair is two crossings, Linux's `kmalloc` and `kfree`, and the endovisor's table of blocks (chapter 6). It is timed by vOSTD with interrupts on in seven rounds of 1,000 pairs, the cheapest kept. The table costs about a hundred and twenty of those cycles: on an earlier build without the table (`.build/r5-before-serial-hello2.log`), the pair took 328.
+The heap pair is two crossings, Linux's `kmalloc` and `kfree`, and the endovisor's [table of blocks](the-kernelet-abi.md#three-small-services). It is timed by vOSTD with interrupts on in seven rounds of 1,000 pairs, the cheapest kept.
 
 ## Tasks
 
-Measured by the scheduler test kernel on its two virtual CPUs (`make -C poc sched-perf`), with the sandbox in a control group of its own.
+Measured by the scheduler test kernel on its two virtual CPUs (`make -C poc sched-perf`), with the sandbox in a control group of its own. The Linux rows run native processes inside the same QEMU guest.
 
-| | median | worst 99th percentile |
+| | median | worst 99th percentile (cycles) |
 |---|---|---|
-| two kernelet tasks yielding to each other on one virtual CPU, one round trip | 3,600 cycles (949 ns) | 5,392 |
-| a blocked high-priority task woken by a lower-priority one on the same virtual CPU, until it runs | 2,250 cycles (593 ns) | 4,510 |
-| the same, woken from the other virtual CPU: `vcpu_kick`, the kick's interrupt and the upcall (chapter 12) | 5,404 cycles (1.42 µs) | 72,852 |
-| two tenant threads of two processes alternating on one virtual CPU through a yield system call, one round trip | 13,230 cycles (3.49 µs) | 40,184 |
-| for scale: two Linux processes on one processor calling `sched_yield()`, one round trip | 5,016 cycles (1.32 µs) | 9,418 |
-| for scale: a Linux process woken through a pipe by one on the other processor | 41,208 cycles (10.9 µs) | 110,156 |
+| three kernelet tasks yielding on one virtual CPU, one rotation | 1,470 cycles (491 ns) | 1,560 |
+| a blocked high-priority task woken by a lower-priority one on the same virtual CPU, until it runs | 1,080 cycles (361 ns) | 1,140 |
+| time from the latest timestamp posted on the other virtual CPU until the receiver samples the clock | 35,250 cycles (11.78 µs) | 52,200 |
+| two tenant threads of two processes alternating on one virtual CPU through a yield system call, one round trip | 48,330 cycles (16.15 µs) | 76,139 |
+| for scale: two Linux processes on one processor calling `sched_yield()`, one round trip | 2,610 cycles (872 ns) | 3,030 |
+| for scale: a Linux process woken through a pipe by one on the other processor | 18,720 cycles (6.25 µs) | 40,710 |
 
-A kernelet task switch, the scheduler's decision included, is therefore under 2,000 cycles; the boots' own medians for the round trip ranged from 2,254 to 3,788 cycles, and the Linux rows moved as much, since the host was shared.
+Task 30 measures the time from calling `yield_now` until it resumes. Task 33 also yields while it waits for the wake-up phase, so a typical rotation goes through tasks 30 → 31 → 33 → 30 and includes three context switches. Its per-boot medians ranged from 1,470 to 1,500 cycles.
 
-The Linux `sched_yield` row is a scale for it, not a baseline: the Linux pair makes two system calls and changes address space, and the kernelet pair does neither, so the kernelet round trip is an upper bound on what the kernelet's own scheduler costs and not a speed-up.
+The Linux `sched_yield` pair makes two system calls and changes address space. All three kernelet tasks stay in kernel mode in one address space.
 
-The tenant-thread row is the honest comparison with it: both are a user thread entering the kernel and another user thread, in another address space, leaving it, timed from the same point in user mode, and the kernelet's costs between two and three times as much. The difference is what each thread pays per trip: the two hooks, in and out, the kernelet's own switch, the adoption of the other address space through `kernelet_switch_mm` (chapter 15), and the kernel proper's save and load of the floating-point registers (chapter 11).
+The tenant-thread and Linux process rows both measure a round trip from user mode through another address space. The tenant-thread median was 18.5 times the Linux median in this run, with per-boot medians ranging from 9,840 to 54,690 cycles. Each tenant switch includes the two hooks, the kernelet's own switch, adoption of the other address space through [`kernelet_switch_mm`](tenant-memory-on-linux-page-tables.md#the-address-space-switch) and the kernel proper's [save and load of the floating-point registers](tasks-and-virtual-cpus.md#one-carrier-many-threads). The test measures their combined cost.
 
-The wake-up across virtual CPUs takes about a microsecond and a half when the kick's interrupt finds the other carrier running kernelet code, of which roughly half a microsecond is the reschedule window of chapter 12 (measured on an earlier build by taking the window's note away: the median fell to about 3,500 cycles): the kick usually lands after the woken virtual CPU has already picked the task, and the note it leaves costs one reschedule that finds nothing to do. Its tail is the widest of any row relative to its median, because the kick may instead find that carrier asleep in `vcpu_idle`, where waking it is a Linux wake-up with Linux's own latency (chapter 11).
+The median interval was 11.78 µs across virtual CPUs and 361 ns on the same virtual CPU. The remote waker can post a new timestamp before the receiver runs. When notifications coalesce, the sample omits the wait before the latest timestamp and can understate wake-up latency.
 
 ## Fairness
 
-The sandbox's control group and a sibling group with equal weight, both confined to the same two processors; the sibling runs busy loops for ten seconds (`make -C poc sched-fair`).
+The sandbox's control group and a sibling group have equal weight and share the same two processors. The sibling runs one busy loop for ten seconds (`make -C poc sched-fair`). Each row is one boot. The sibling's share is its CPU time divided by elapsed wall time, so an even split gives it one processor.
 
-| the sandbox runs | the sibling's share, in processors | runnable tasks of the sandbox that Linux saw at once |
+| the sandbox runs | the sibling's share, in processors | maximum number of carriers sampled runnable |
 |---|---|---|
-| 1 task | 0.994 | 2 |
+| 1 task | 0.998 | 2 |
 | 50 tasks | 0.995 | 2 |
-| 50 tasks and one that holds a guard for 10 ms at a time | 0.884 in the bench run; 0.986 and 0.990 in two reruns (`sched-fair50o-retry1.log`, `-retry2.log`) | 2 |
+| 50 tasks and one that holds a guard for 10 ms at a time | 0.996 | 2 |
 
-Linux never saw more than two of the sandbox's tasks runnable at once, its two carriers, whether the kernelet ran one task or fifty: that is the two-level argument of chapter 11, and the reason chapter 13's fairness holds.
+The driver reads `/proc` for the two carrier PIDs about every 5 ms. The last column gives the largest number in state `R` in one sample. The sibling's share varied by 0.34% across the three boots.
 
-One run of the third row fell short, for a reason never found. In the bench run of that row, and in two runs on earlier builds, the sibling got less than nine tenths of a processor; the two reruns of the row are given beside it, and the claim rests on no more than that. The one thing the test measures about interference, the time the sandbox's carriers spent descheduled by the guest's own Linux while running kernelet code, which it reports as *stolen*, was no higher in the odd run of this build than in the passing ones, and the test does not read how long the host kept the whole guest off a processor. A measurement of fairness on a shared host means little, so the test is in `make -C poc bench`, which reports and does not fail.
+Linux schedules the carriers. The guest scheduler keeps its own run queues and switches tasks on those carriers, so adding guest tasks creates no additional Linux tasks.
+
+The extra task repeatedly holds a guest preemption guard for 10 ms. Linux can still schedule the sibling group during that interval. The table measures CPU share over the whole run. It gives no bound on how long a particular task waits to run.
 
 ## Memory
 
 Measured by the memory test kernel (`make -C poc mem-perf`), with a tenant program that times each access with the cycle counter.
 
-| | median | worst 99th percentile |
+| | median | worst 99th percentile (cycles) |
 |---|---|---|
-| first touch of a page the kernel mapped ahead | 82 cycles (22 ns), 0 faults | 310 |
-| `map`, one page per call | 780 cycles (206 ns) | 1,324 |
-| `map` of 512 pages under one cursor, per page | 817 cycles (215 ns) | 1,595 |
-| protect 2 MiB read-only, with its flush | 422,516 cycles (111 µs) | 648,652 |
-| a read of each page after that protect | 80 cycles (21 ns), 0 faults | 298 |
-| copy 64 bytes out of tenant memory | 184 cycles (49 ns) | 270 |
-| copy 4 KiB out of tenant memory | 406 cycles (107 ns) | 2,392 |
-| the kernel proper's `fork` of a process with 64 MiB mapped (16,384 pages over 256 frames, each mapped 64 times): a protect of the parent, a map into the child | 38.7 M cycles (10.2 ms) | 45.0 M |
-| the child's first read pass over the 64 MiB of mappings | 2.0 M cycles (0.52 ms), 0 faults | 2.1 M |
-| the parent's re-read of the 64 MiB of mappings after the fork | 1.9 M cycles (0.51 ms), 0 faults | 2.0 M |
-| the kernel proper's unmap of the 64 MiB, under one cursor | 1.8 M cycles (0.48 ms) | 2.5 M |
+| first touch of a page the kernel mapped ahead | 30 cycles (10 ns), 0 faults | 210 |
+| `map`, one page per call | 450 cycles (150 ns) | 1,680 |
+| `map` of 512 pages under one cursor, per page | 482 cycles (161 ns) | 1,445 |
+| protect 2 MiB read-only, with its flush | 175,830 cycles (58.75 µs) | 549,870 |
+| a read of each page after that protect | 30 cycles (10 ns), 0 faults | 210 |
+| copy 64 bytes out of tenant memory | 60 cycles (20 ns) | 240 |
+| copy 4 KiB out of tenant memory | 210 cycles (70 ns) | 630 |
+| the kernel proper's `fork` of a process with 64 MiB mapped (16,384 pages over 256 frames, each mapped 64 times): a protect of the parent, a map into the child | 17,000,370 cycles (5.68 ms) | 34,695,330 |
+| the child's first read pass over the 64 MiB of mappings | 1,564,740 cycles (0.52 ms), 0 faults | 3,001,950 |
+| the parent's re-read of the 64 MiB of mappings after the fork | 1,549,770 cycles (0.52 ms), 0 faults | 2,826,420 |
+| the kernel proper's unmap of the 64 MiB, under one cursor | 1,829,130 cycles (0.61 ms) | 3,251,280 |
 
 What the rows say, one at a time.
 
-**A page the kernel mapped costs nothing at its first touch.** The entry is in Linux's page table from the moment `vm_map` returns, so the tenant's first access is a TLB miss and a hardware walk, 82 cycles, with no fault. That is a container's cost, and it is the design's whole reason: any scheme that let Linux's page table be filled lazily, on demand, would pay a fault, many times the cost of a walk, at the first touch of every page.
+**First touch incurs no page fault.** The entry is in Linux's page table from the moment `vm_map` returns. The tenant's first access took 30 cycles at the median, with no fault across the 4,096 pages tested.
 
-**A `map` costs a crossing.** 780 cycles is one service call: the stub, the address-space lock, the grant check, and Linux's insert. A kernel that maps 512 pages under one cursor pays it 512 times. That is the price of letting trusted code check every frame, paid once per page, where the first-touch saving is collected once per page too.
+**A `map` costs a crossing.** The 450-cycle median includes the stub, the address-space lock, the grant check and Linux's insert. A kernel that maps 512 pages under one cursor pays it 512 times. That is the price of letting trusted code check every frame, paid once per page, where the first-touch saving is collected once per page too.
 
-**A protect costs a crossing per page and saves a refault per page.** 2 MiB read-only is 512 `vm_protect` calls and one flush, about 111 µs; the reads afterwards take 80 cycles and no fault, because the entries were rewritten in place and never removed.
+**A protect costs a crossing per page and saves a refault per page.** Making 2 MiB read-only takes 512 `vm_protect` calls and one flush, about 59 µs. The reads afterwards take 30 cycles at the median and cause no faults because the entries were rewritten in place.
 
-**Copies cost a walk.** 184 cycles for 64 bytes is the software walk of chapter 16 plus the copy; a direct copy on a machine would be a fraction of that. For 4 KiB the walk disappears into the copy.
+**Copies cost a walk.** The 60 cycles for 64 bytes include the [software walk](what-vostd-adds-on-top.md#reading-the-table) and the copy. Copying 4 KiB takes 210 cycles at the median.
 
-**`fork` is the trade-off.** The `fork` and unmap rows are the test kernel doing what Asterinas's full kernel proper does for those system calls, not Linux's. A `fork` of a process with 64 MiB mapped costs two crossings per page, a protect of the parent and a map into the child, and takes 10 ms. In exchange, neither the child's first read pass over the memory nor the parent's re-read takes a single fault: half a millisecond each, which is the cost of the TLB misses and walks alone, since the grant is small and the 64 MiB are 256 frames mapped over and over, so the data never leaves the cache. (A write to a shared page after the fork still faults, as copy-on-write requires.) A design that made the fork cheap by deferring the work to faults would pay it back, with interest, the first time either process touched its memory. A kernel that forks and never touches the memory, as a shell does before `exec`, loses by it; everything else gains.
+**`fork` is the trade-off.** The test kernel protects the parent's pages and maps them into the child. For 64 MiB of mappings that took 5.68 ms. The child's first read pass and the parent's re-read each took about half a millisecond with no faults. The test maps the same 256 frames repeatedly, so the 64 MiB of mappings cover only 1 MiB of distinct data. A write to a shared page after the fork still faults, as copy-on-write requires.
 
 <div class="recap">
 
-**Recap.** The stack switches of a crossing cost a few nanoseconds; a memory service, with Linux's lock and its work, costs several hundred cycles. A kernelet task switch costs under two thousand cycles and never involves Linux. A sandbox's share of the processors does not depend on what its kernel does, in all but one unexplained run of this build and two of earlier ones. A page costs a crossing to map and nothing to touch; a copy costs a walk; a fork costs two crossings per page and makes every later read free.
+**Recap.** A kernelet task switch stays inside the guest. Switching between tenant processes also crosses the host boundary and changes address spaces. Linux schedules the carriers independently of guest guard duration. The memory tests show where the guest pays for eager mapping. Each page costs a service call to map, and the first read needs no page fault.
 
 </div>

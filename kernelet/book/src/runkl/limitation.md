@@ -6,13 +6,13 @@ This page collects incomplete features, temporary compatibility behavior and kno
 
 ### POSIX message queues
 
-**Temporary omission, pending Asterinas support.** `runkl` accepts a well-formed OCI mount with `type: "mqueue"`, logs a warning naming its destination, and skips the operation in the guest. For example, Docker's request to mount `mqueue` at `/dev/mqueue` no longer prevents creation by itself. Ordinary mount syntax validation still applies.
+**Temporary omission, pending Asterinas support.** `runkl` accepts a well-formed OCI mount with `type: "mqueue"`, logs a warning naming its destination, and skips the operation in the guest. For example, Docker's request to mount `mqueue` at `/dev/mqueue` does not prevent creation by itself. Ordinary mount syntax validation still applies.
 
 The agent does not create a placeholder directory, cover existing files, or apply the skipped mount's flags. An existing destination keeps its prior contents and access mode; a missing destination stays absent unless another operation creates it. Later mounts still run in their configured order. The workload gains neither a message-queue filesystem nor POSIX `mq_*` operations. Asterinas lacks both the filesystem registration and the syscall handlers; this is not a kernelet feature restriction. **TODO:** replace this omission with a real guest mount once Asterinas implements the facility. Other filesystem errors are not ignored by this policy.
 
 ### Tmpfs mount options
 
-**Asterinas limitation.** The runtime passes `mode`, `uid`, `gid` and `size` to the guest mount syscall, but current Asterinas ignores that filesystem data; permissions, ownership and capacity limits therefore do not match those requests. In particular, `/dev/shm` can remain mode 0755 instead of 1777, affecting non-root workloads. The runtime no longer compensates with `chmod` or `chown`. [Filesystem setup](host-bind-mounts.md#user-selection-and-common-mount-preparation)
+**Asterinas limitation.** The runtime passes `mode`, `uid`, `gid` and `size` to the guest mount syscall, but current Asterinas ignores that filesystem data; permissions, ownership and capacity limits therefore do not match those requests. In particular, `/dev/shm` can remain mode 0755 instead of 1777, affecting non-root workloads. The runtime does not compensate with `chmod` or `chown`. [Filesystem setup](host-bind-mounts.md#user-selection-and-common-mount-preparation)
 
 ### Cgroup directory visibility across mounts
 
@@ -40,7 +40,7 @@ The copies do not synchronize in either direction, including changes made by sub
 
 ## Hooks, process management and transport
 
-- **Invalid thread TLS — Asterinas limitation.** On x86-64, `clone(CLONE_SETTLS)` lacks the FS-base range validation needed to reject invalid arguments with `EPERM` at process creation. The kernelet-only check has been removed pending a shared Asterinas fix. Endovisor retains its independent register-installation checks, which do not provide equivalent syscall error behavior.
+- **Invalid thread TLS — Asterinas limitation.** On x86-64, `clone(CLONE_SETTLS)` lacks the FS-base range validation needed to reject invalid arguments with `EPERM` at process creation. The endovisor checks the register values when installing them, which does not provide equivalent syscall error behavior.
 
 - **Host hook effects — limited by the snapshot.** Host hooks cannot directly modify the guest filesystem through the proxy PID, and creation rejects edits to the packed source tree. The agent reports `MOUNTS_READY` before its root switch; the CLI runs creation hooks and rechecks the snapshot before releasing it. Live filesystem sharing is required to preserve host edits through this path. `createContainer` is rejected unless `org.asterinas.runkl.host-create-container="true"` opts into host execution. The implementation does not yet enter the sandbox-specific host network namespace required by the target adaptation, and `features` omits this hook. Replace this opt-in path once host namespace placement is available; host execution will still be a deliberate difference from OCI, not guest execution. [Hook compatibility](oci-compatibility.md#lifecycle-hooks)
 - **Additional processes — deferred.** Runc-compatible `exec` and independently observable process identities/exit results are not implemented. [CLI scope](runkl-design.md#command-line)

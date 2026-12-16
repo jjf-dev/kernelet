@@ -1,10 +1,10 @@
 # The kernelet ABI
 
-The previous chapter was the view from above the framework: a kernel that allocates frames, maps pages and enters user mode. This chapter is the view from below: what is in the image file that the holder registered, and how the code in it talks to the host. Nothing in it runs yet; it is the shape that the next chapters fill in.
+[The first kernel we will run](../introduction/the-first-kernel-we-will-run.md) shows the view from above the framework: a kernel that allocates frames, maps pages and enters user mode. This chapter is the view from below: what is in the image file that the holder registered, and how the code in it talks to the host. Nothing in it runs yet; it is the shape that the next chapters fill in.
 
 A kernelet image is two layers of code compiled into one file, held together by a third thing, an interface.
 
-1. **The kernel proper**, the hundred-line kernel of the last chapter: safe Rust, never edited.
+1. **The kernel proper**, the hundred-line example kernel: safe Rust, never edited.
 2. **vOSTD**, a Rust crate whose library name is `ostd`, so that the kernel proper's `use ostd::...` lines resolve to it. It offers every type and function the kernel proper uses, with the same names and signatures as the real OSTD. It is in `vostd/`.
 3. **The image ABI** (an *application binary interface* is the exact layout of what two separately compiled pieces of code pass each other), a few C-layout structures that both vOSTD and the endovisor know: what the host tells the kernelet at start, which functions the kernelet may call, and which functions the host may call. It is in `vostd/src/abi.rs` on the Rust side and `endovisor/kernelet.h` on the C side, and the two must agree byte for byte.
 
@@ -50,7 +50,6 @@ pub struct BootArgs {
 pub struct Services {
     pub abi_version: u64,
     pub log_write: unsafe extern "C" fn(ptr: *const u8, len: u64),
-    // ... console_write, added later in the table
     pub mem_alloc: unsafe extern "C" fn(size: u64, align: u64) -> *mut u8,
     pub mem_free: unsafe extern "C" fn(ptr: *mut u8, size: u64, align: u64),
     pub user_run: unsafe extern "C" fn(ctx: *mut RawUserContext) -> u64,
@@ -63,9 +62,9 @@ pub struct Services {
     pub vcpu_boot: unsafe extern "C" fn(id: u64),
     pub vcpu_kick: unsafe extern "C" fn(id: u64),
     pub vcpu_idle: unsafe extern "C" fn(deadline_ns: u64),
-    pub vcpu_yield: unsafe extern "C" fn(),
     // ... vcpu_on_spin, fpu_save, fpu_load
     pub stop: unsafe extern "C" fn(code: u64) -> !,
+    // ... console_write, console_read_byte, agent_xfer
 }
 
 /// The kernelet functions the host may call.
@@ -82,7 +81,9 @@ pub struct EntryTable {
 
 vOSTD is the only crate in the image that can reach the service table, which it keeps private, so only vOSTD can call a service.
 
-Two rules shape every service. Arguments are integers or pointers into the kernelet's own memory: a space number, a virtual address, a physical address, a buffer to log. The one exception is `mem_free`, whose pointer is into host memory that `mem_alloc` returned, below; the endovisor checks it against a table of the blocks it handed out, kept where the kernelet cannot reach, reads the block's number below the pointer with a read that tolerates a fault, and refuses what it does not recognize (a stale pointer to a block that was freed and handed out again at the same address is the one case it cannot tell apart). And the host writes into the kernelet only through the two pointers vOSTD hands it for that purpose, the user context that `user_run` is given and the area that `fpu_save` is given, and keeps no other. Both keep a buggy vOSTD from steering the endovisor into writing wherever the kernelet says.
+Service arguments are integers or pointers into the kernelet's own memory: a space number, a virtual address, a physical address, a buffer to log. The one exception is `mem_free`, whose pointer is into host memory that `mem_alloc` returned, below; the endovisor checks it against a table of the blocks it handed out, kept where the kernelet cannot reach, reads the block's number below the pointer with a read that tolerates a fault, and refuses what it does not recognize (a stale pointer to a block that was freed and handed out again at the same address is the one case it cannot tell apart).
+
+Three services write to buffers supplied by vOSTD. `user_run` updates the user context, `fpu_save` fills the save area, and `agent_xfer` receives data into a caller-provided buffer. vOSTD must keep each buffer valid and writable for the duration of the call.
 
 vOSTD defines the entry table under the symbol `kernelet_entry_table`; the final linker records its address in ELF's `e_entry` field:
 
@@ -96,20 +97,21 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
     vcpu_entry: crate::vcpu_entry,
     virq_entry: crate::vcpu::klet_virq_entry,
     max_vcpus: crate::cpu::MAX_CPUS as u32,
-    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
+    boot_requirements: KLET_BOOT_FOUR_LEVEL_PT | KLET_BOOT_AGENT_XFER | KLET_BOOT_FLUSH_CURRENT | if cfg!(feature = "require-stable-tsc") { KLET_BOOT_STABLE_TSC } else { 0 },
 };
 ```
 
-The endovisor checks `abi_version` at registration and reports `EPROTO` on a mismatch.
+The endovisor and vOSTD both use image ABI version 10. The endovisor checks `abi_version` at registration and reports `EPROTO` on a mismatch.
 Registration fails with `ENOEXEC` if `max_vcpus` is zero or `boot_requirements` contains unknown bits.
 All vOSTD images set bit 1, `KLET_BOOT_FOUR_LEVEL_PT`, because their guest page walker uses four levels.
+They set bit 3, `KLET_BOOT_FLUSH_CURRENT`, to require [flushing the active space](tenant-memory-on-linux-page-tables.md) through `vm_flush`.
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.
 If any check fails, exec reports `EOPNOTSUPP`.
 
 ## The grant and the direct map
 
-The holder requests a **grant** of RAM with `memory_initial`. The endovisor rounds the request up to a multiple of 2 MiB and accepts grants through 4 GiB. On the first carrier's arrival it charges the sandbox's control group and obtains zeroed pages from Linux. It prefers adjacent pages and accepts smaller runs when the host is fragmented. Image ABI 9 supplies a pointer to a sorted array containing the physical address of every granted page. The endovisor retains the array for the lifetime of the instance and checks membership before inserting a frame into a tenant's address space.
+The holder requests a **grant** of RAM with `memory_initial`. The endovisor rounds the request up to a multiple of 2 MiB and accepts grants through 4 GiB. On the first carrier's arrival it charges the sandbox's control group and obtains zeroed pages from Linux. It prefers adjacent pages and accepts smaller runs when the host is fragmented. `BootArgs::grant_pages_ptr` supplies a pointer to a sorted array containing the physical address of every granted page. The endovisor retains the array for the lifetime of the instance and checks membership before inserting a frame into a tenant's address space.
 
 *Simplified from `endovisor/sandbox.c`: `klet_sandbox_start`.*
 
@@ -177,12 +179,12 @@ static HEAP: HostHeap = HostHeap;
 
 **The console and the log.** `console_write` sends the bytes supplied by the kernel's `println!` and the guest TTY to the configured console file.
 Consecutive writes can form a single line.
-For input, a host write to the sandbox descriptor queues bytes and raises `KLET_VIRQ_CONSOLE` (bit 3) on vCPU 0. Image ABI 9 supplies `console_read_byte()`, which returns the next byte or `-EAGAIN` when the queue is empty. Asterinas drains the queue in a guest thread and feeds its serial TTY line discipline.
+For input, a host write to the sandbox descriptor queues bytes and raises `KLET_VIRQ_CONSOLE` (bit 3) on vCPU 0. `console_read_byte()` returns the next byte or `-EAGAIN` when the queue is empty. Asterinas drains the queue in a guest thread and feeds its serial TTY line discipline.
 vOSTD sends diagnostic records, including panic messages, to `log_write`, which adds a newline to each log record.
 The endovisor queues both streams for a host worker so that a call made under a guest spin lock can return without blocking on the destination.
 When the holder omits an output file, the endovisor uses Linux's kernel log for that stream.
 
-**Temporary guest agent channels.** Image ABI 9 images built against the extended service table set bit 2 in their boot requirements. Older hosts reject the image before invoking it. The extension supplies `agent_xfer(channel, send, buf, size)`. The endovisor connects channel 0 to the runtime's control stream and channel 1 to its stdio stream. The call transfers up to 4096 bytes and returns the number transferred. A receive returns zero at EOF. Either direction can return `-EAGAIN`, and an unconfigured channel returns `-ENODEV`. Asterinas checks that the caller is PID 1 each time it opens, reads, or writes its guest device. The separate control stream lets PID 1 service keepalive and signal requests while workload output is blocked. The temporary guest devices support nonblocking transfers and report `POLLERR` for polling. A guest-local control ioctl lets PID 1 distinguish a child that committed exec from a child that died before exec. Asterinas answers that query without a new endovisor service.
+**Temporary guest agent channels.** vOSTD sets bit 2 (`KLET_BOOT_AGENT_XFER`) in `boot_requirements` to require the `agent_xfer(channel, send, buf, size)` service. The endovisor connects channel 0 to the runtime's control stream and channel 1 to its stdio stream. The call transfers up to 4096 bytes and returns the number transferred. A receive returns zero at EOF. Either direction can return `-EAGAIN`, and an unconfigured channel returns `-ENODEV`. Asterinas checks that the caller is PID 1 each time it opens, reads, or writes its guest device. The separate control stream lets PID 1 service keepalive and signal requests while workload output is blocked. The temporary guest devices support nonblocking transfers and report `POLLERR` for polling. A guest-local control ioctl lets PID 1 distinguish a child that committed exec from a child that died before exec. Asterinas answers that query without a new endovisor service.
 
 **Power-off.** `poweroff` is the service `stop`, which never returns. The endovisor ends the sandbox with it, never the host.
 

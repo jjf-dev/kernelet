@@ -91,7 +91,7 @@ static void klet_coro_prepare(struct klet_carrier *c)
 }
 ```
 
-The first `klet_switch` onto a new stack lands in the kernelet's entry point, through a trampoline. The trampoline moves the carrier pointer from `r12` into the first-argument register and calls `klet_coro_main`, which for virtual CPU 0 is the call to `kernelet_entry` from chapter 6, on a stack the kernelet owns.
+The first `klet_switch` onto a new stack lands in the kernelet's entry point, through a trampoline. The trampoline moves the carrier pointer from `r12` into the first-argument register and calls `klet_coro_main`, which for virtual CPU 0 is the call to [`kernelet_entry`](the-kernelet-abi.md#how-the-kernelet-starts), on a stack the kernelet owns.
 
 The endovisor wraps the switch in two functions, one for each direction:
 
@@ -104,21 +104,18 @@ static void klet_enter(struct klet_carrier *c, u64 run_ret)
 	c->run_ret = run_ret;                   /* what user_run will return, if that is where it stopped */
 	c->state = KLET_RUNNING;
 	c->depth = 0;
-	klet_mirror_in(c);                      /* note Linux's preemption count, for the mirror built later */
-	klet_watch_arm(c);                      /* the watch timer on this processor, built later */
 	klet_switch(&c->linux_sp, c->coro_sp);  /* returns when the kernelet leaves */
 }
 
 /* On a kernelet stack: give control back to Linux. */
 static void klet_leave(struct klet_carrier *c, enum klet_cstate state)
 {
-	klet_mirror_out(c, state == KLET_DEAD); /* what the kernelet lent Linux's preemption count, taken back */
 	c->state = state;
 	klet_switch(&c->coro_sp, c->linux_sp);  /* returns when the kernelet is next entered */
 }
 ```
 
-`klet_enter` is called from exactly two places, the two hooks: the resume hook, which also makes a new carrier's first entry on its way out of the exec (chapter 8), and the syscall hook. Each of those is a frame on the Linux stack, and `klet_switch` parks that frame until the kernelet leaves.
+`klet_enter` is called from exactly two places, the two hooks: the resume hook, which also makes a [new carrier's first entry](carriers.md#entering-the-kernelet) on its way out of the exec, and the syscall hook. Each of those is a frame on the Linux stack, and `klet_switch` parks that frame until the kernelet leaves.
 
 ## Where the stacks come from
 
@@ -145,7 +142,7 @@ u64 klet_kstack_alloc(struct klet_inst *inst)
 	if (inst->kstack_made >= inst->kstack_max)          /* the pool is bounded: max_tasks + nr_vcpus stacks, from KLET_CREATE */
 		return 0;                                       /* vOSTD turns 0 into an out-of-memory error */
 	inst->kstack_made++;
-	base = __vmalloc(KLET_STACK_SIZE, GFP_KERNEL_ACCOUNT);   /* else grow the pool; charged to the sandbox (chapter 8) */
+	base = __vmalloc(KLET_STACK_SIZE, GFP_KERNEL_ACCOUNT);   // Charge pool growth to the sandbox.
 	k = kzalloc(sizeof(*k), GFP_KERNEL);
 	k->base = base; k->busy = true;
 	list_add_tail(&k->link, &inst->kstack_all);

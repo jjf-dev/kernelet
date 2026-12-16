@@ -6,7 +6,7 @@ The book is organized around an introduction, system design, and the interfaces 
 
 | Part | What it covers |
 |---|---|
-| [Introduction](introduction/README.md) | Motivation, terminology, and the Hello World kernel |
+| [Introduction](introduction/README.md) | Motivation, terminology, the threat model, and the Hello World kernel |
 | [Design](design/README.md) | The accepted design and implementation, including mechanisms that require several components to cooperate |
 | [Endovisor](endovisor/README.md) | The UAPI exposed to host programs and the host services exposed to vOSTD |
 | [runkl](runkl/README.md) | The command-line interface exposed to users |
@@ -14,9 +14,9 @@ The book is organized around an introduction, system design, and the interfaces 
 
 [Design proposals](design/proposals/README.md) live within Design. They develop and review optimizations, alternatives, and new material. A proposal is not a promise about the accepted design or the implementation's behavior. Accepted proposals are incorporated into the relevant chapters and, where applicable, the implementation. Declined or withdrawn proposals remain available with the reasons for the decision.
 
-Start with [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md) for the motivation, then read [The first kernel we will run](introduction/the-first-kernel-we-will-run.md) before moving on to [System design](design/README.md). To suggest a change, read [Contributing a design proposal](design/proposals/README.md) and use the [proposal template](design/proposals/template.md). Each proposal's title and filename begin with its original submission date, such as `2026-10-27 Improve syscall performance` and `2026-10-27-improve-syscall-performance.md`.
+Start with [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md) for the motivation. [Threat model and trust boundaries](introduction/threat-model.md) explains which parts of a kernelet the host trusts. Read [The first kernel we will run](introduction/the-first-kernel-we-will-run.md) before moving on to [System design](design/README.md). To suggest a change, read [Contributing a design proposal](design/proposals/README.md) and use the [proposal template](design/proposals/template.md). Each proposal's title and filename begin with its original submission date, such as `2026-10-27 Improve syscall performance` and `2026-10-27-improve-syscall-performance.md`.
 
-To build and boot the example kernel, follow [Building and running](https://github.com/asterinas/kernelet-prototype/blob/main/kernelet/README.md#building-and-running).
+To build and boot the example kernel, follow [Building and running](https://github.com/TongmingLAIC/kernelet/blob/main/kernelet/README.md#building-and-running).
 
 ## Design explanations and interface specifications
 
@@ -54,28 +54,29 @@ Each chapter uses only what the ones before it have built.
 
 The terminology used below is introduced in [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md#the-words). [The first kernel we will run](introduction/the-first-kernel-we-will-run.md) walks through the hundred-line example kernel used by the design chapters.
 
-4. **System design** introduces the scope and reading order of the design chapters.
-5. **The endovisor UAPI**, its user-space interface, is what a program on the host may ask of the endovisor: the image as a file, the device node and its descriptors, and how user space creates the carriers.
-6. **The kernelet ABI**, its binary interface, is how a kernelet talks to its host from the inside: the tables passed between host and kernelet, the grant, and the first services.
-7. **Carrier hooks and patch overview** adds the two carrier event hooks, where a carrier enters and leaves kernelet code, and lists the rest of the small patch Kernelet applies to Linux.
-8. **Carriers** puts a kernelet on the Linux tasks it runs on.
-9. **Two stacks** is how a kernelet keeps its own stacks on a Linux task.
-10. **Into user mode and back** is the round trip of a system call, after which the hundred-line kernel prints its greeting.
-11. **Tasks and virtual CPUs** gives the kernelet its own tasks and its own scheduler.
-12. **Virtual interrupts** gives it a timer.
-13. **Sharing a processor politely** keeps it from holding a processor against Linux.
-14. **Stopping a kernelet** removes it, even when it will not cooperate.
-15. **Tenant memory on Linux's page tables** puts the tenant's memory in a Linux address space that the kernelet edits only by asking.
-16. **What vOSTD adds on top** is the bookkeeping that keeps that arrangement memory-safe, or *sound*, as introduced in [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md#a-kernel-in-two-layers).
-17. **What it costs** gives the numbers.
+- [System design](design/README.md) introduces the scope and reading order of the design chapters.
+- [The endovisor UAPI](design/the-endovisor-uapi.md), its user-space interface, is what a program on the host may ask of the endovisor: the image as a file, the device node and its descriptors, and how user space creates the carriers.
+- [The kernelet ABI](design/the-kernelet-abi.md), its binary interface, is how a kernelet talks to its host from the inside: the tables passed between host and kernelet, the grant, and the first services.
+- [Carrier hooks and patch overview](design/carrier-hooks.md) adds the two carrier event hooks, where a carrier enters and leaves kernelet code, and lists the rest of the small patch Kernelet applies to Linux.
+- [Carriers](design/carriers.md) puts a kernelet on the Linux tasks it runs on.
+- [Two stacks](design/two-stacks.md) is how a kernelet keeps its own stacks on a Linux task.
+- [Into user mode and back](design/into-user-mode-and-back.md) is the round trip of a system call, after which the hundred-line kernel prints its greeting.
+- [Tasks and virtual CPUs](design/tasks-and-virtual-cpus.md) gives the kernelet its own tasks and its own scheduler.
+- [Virtual interrupts](design/virtual-interrupts.md) gives it a timer.
+- [Sharing a processor politely](design/sharing-a-processor-politely.md) keeps it from holding a processor against Linux.
+- [Stopping a kernelet](design/stopping-a-kernelet.md) removes it, even when it will not cooperate.
+- [Tenant memory on Linux's page tables](design/tenant-memory-on-linux-page-tables.md) puts the tenant's memory in a Linux address space that the kernelet edits only by asking.
+- [What vOSTD adds on top](design/what-vostd-adds-on-top.md) is the bookkeeping that keeps that arrangement memory-safe, or *sound*, as introduced in [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md#a-kernel-in-two-layers).
+- [What it costs](design/what-it-costs.md) gives the numbers.
 
-Chapters 15 and 16, where the tenant's memory moves onto Linux's page tables without giving up soundness, are the climax; everything before them prepares for them.
+The design builds up to two questions. How can a tenant [use Linux's page tables](design/tenant-memory-on-linux-page-tables.md)? How does [vOSTD keep that arrangement sound](design/what-vostd-adds-on-top.md)?
 
 ## Conventions
 
 The book uses the following conventions.
 
-- A few words are used in exactly one sense throughout; the [introductory word table](introduction/why-a-kernel-of-your-own.md#the-words) collects the first of them, and the chapter named beside a word there defines it in full.
+- Link to a chapter or section by name or topic. Let mdBook number the chapters.
+- The [introductory word table](introduction/why-a-kernel-of-your-own.md#the-words) defines the main terms and links to the chapters that explain them in detail.
 - Linux functions are linked to the version 6.12 source on `elixir.bootlin.com` the first time they are named, so that you can read the real code.
 - Most figures are diagrams written as text in the page source; a few are drawings.
 - Comparison sections, such as **Kata comparison**, focus on differences. When behavior is the same, state that briefly instead of repeating the shared behavior. Explain only the differences and their consequences, with source links where needed.

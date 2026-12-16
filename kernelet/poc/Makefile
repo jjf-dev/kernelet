@@ -22,7 +22,7 @@ KERNEL_PROPER_DEP := $(CURDIR)/poc/kernels/mem/mem
 else ifeq ($(filter $(KLET_KERNEL),piecheck paniccheck),)
 $(error unknown PoC kernel $(KLET_KERNEL))
 endif
-TESTS := hello pie probe yield sched-policy sched-coop sched-fpu \
+TESTS := hello pie probe yield sched-policy sched-preempt sched-fpu \
          mem-func mem-r2 mem-conc mem-kill mem-pressure panic-test
 
 STAGE = $(BUILD)/stage-poc
@@ -184,13 +184,9 @@ panic-test-one:
 	$(SUITE_MAKE) run SERIAL=$(BUILD)/serial-panic-$(KLET_PANIC).log TIMEOUT=$(call boot_timeout,60)
 	python3 poc/tests/panic/check-panic-log.py $(BUILD)/serial-panic-$(KLET_PANIC).log $(KLET_PANIC)
 
-# WATCH=0 loads the module with the per-processor watch timer turned off, which
-# is the control for the yield test. The carrier of the sandbox's one virtual
-# CPU is pinned to CPU 0 (-p), with the competitor; the prodder and run-test
-# itself are on CPU 1.
-WATCH ?= 1
+# The carrier and competitor share CPU 0. The RCU prodder runs on CPU 1.
 stage-yield: endovisor-module image $(HOLDER) $(BUILD)/yield-rival $(RUNTEST)
-	$(call stage_base,klet_watch=$(WATCH))
+	$(call stage_base,)
 	cp $(BUILD)/yield-rival $(STAGE)/yield-rival
 	$(call stage_cmd,yield)
 	printf '%s\n' \
@@ -202,7 +198,7 @@ stage-yield: endovisor-module image $(HOLDER) $(BUILD)/yield-rival $(RUNTEST)
 	  'run /holder run -k -p -c $(SANDBOX_CG) yieldk 1' \
 	  'wait rival' \
 	  'kill prodder' > $(STAGE)/tests/10-yield.cmd
-	@echo "staged: endovisor.ko (klet_watch=$(WATCH)), /yieldk.image, /tests/10-yield"
+	@echo "staged: endovisor.ko, /yieldk.image, /tests/10-yield"
 
 # PROBE_RUNMODE says how the probe's sandbox ends: `kill`, a SIGKILL to the
 # carrier of vCPU 0 a second after the start, which the watch timer finds in
@@ -232,10 +228,9 @@ SCHED_MODE    ?= policy
 SCHED_DUR     ?= 3000
 SCHED_ARGS    ?=
 SCHED_RUNMODE ?= policy
-MIRROR        ?= 1
 
 stage-sched: endovisor-module image $(HOLDER) $(BUILD)/run-sched
-	$(call stage_base,klet_watch=$(WATCH) klet_mirror=$(MIRROR))
+	$(call stage_base,)
 	cp $(BUILD)/run-sched $(STAGE)/tests/10-sched
 	chmod +x $(STAGE)/tests/10-sched
 	printf '%s\n%s\n%s\n' '$(SCHED_RUNMODE)' '$(SCHED_VCPUS)' \
@@ -252,17 +247,14 @@ sched-boot:
 SCHED_TIMEOUT ?= 180
 
 SCHED_POLICY_LOG := $(BUILD)/serial-sched-policy.log
-SCHED_COOP_ON    := $(BUILD)/serial-sched-coop-on.log
-SCHED_COOP_OFF   := $(BUILD)/serial-sched-coop-off.log
-SCHED_COOP_OVER  := $(BUILD)/serial-sched-coop-over.log
 SCHED_FAIR1      := $(BUILD)/serial-sched-fair1.log
 SCHED_FAIR50     := $(BUILD)/serial-sched-fair50.log
 SCHED_FAIR50O    := $(BUILD)/serial-sched-fair50o.log
 SCHED_PERF_LOG   := $(BUILD)/serial-sched-perf-
 
-.PHONY: sched-policy sched-coop sched-fair sched-perf sched-fpu sched
+.PHONY: sched-policy sched-preempt sched-fair sched-perf sched-fpu sched
 # The sched tests; sched-fair and sched-perf are measurements, run by `bench`.
-sched: sched-policy sched-coop sched-fpu
+sched: sched-policy sched-preempt sched-fpu
 
 # 1. The policy is obeyed, and it preempts.
 sched-policy:
@@ -276,22 +268,25 @@ sched-fpu:
 	cp $(SERIAL) $(BUILD)/serial-sched-fpu.log
 	@$(SUITE_MAKE) --no-print-directory check-sched-fpu
 
-# 2. Cooperative: the mirror, with it and without it, and the overstayer.
-#
-# The design bounds a critical section that Linux wants the processor back
-# from at two 1 ms ticks (watch.c forces the yield at the first tick at least a
-# millisecond after the first strike). The check allows 4000 us, because the
-# deferral is measured in wall clock, and a tick that a busy host delivers late
-# lengthens it; the check prints beside it the boot's stolen_ms and the longest
-# gap between two watch ticks.
-sched-coop:
-	$(SUITE_MAKE) sched-boot SCHED_MODE=coop SCHED_RUNMODE=coop SCHED_DUR=10000 SCHED_TIMEOUT=180 MIRROR=1
-	cp $(SERIAL) $(SCHED_COOP_ON)
-	$(SUITE_MAKE) sched-boot SCHED_MODE=coop SCHED_RUNMODE=coop SCHED_DUR=10000 SCHED_TIMEOUT=180 MIRROR=0
-	cp $(SERIAL) $(SCHED_COOP_OFF)
-	$(SUITE_MAKE) sched-boot SCHED_MODE=coop-over SCHED_RUNMODE=coop SCHED_DUR=10000 SCHED_TIMEOUT=180 MIRROR=1
-	cp $(SERIAL) $(SCHED_COOP_OVER)
-	@$(SUITE_MAKE) --no-print-directory check-sched-coop
+# Run the same workload and checks in every Linux preemption model.
+# Check the active mode so a silently ignored boot parameter cannot pass.
+define run_preemption_modes
+	@set -e; for mode in none voluntary full; do \
+	  log=$(BUILD)/serial-$(1)-$$mode.log; \
+	  $(SUITE_MAKE) run KERNEL_CMDLINE="$(KERNEL_CMDLINE) preempt=$$mode" \
+	    TIMEOUT=$(call boot_timeout,180) SERIAL=$$log; \
+	  grep -F "Dynamic Preempt: $$mode" $$log; \
+	  if [ "$$mode" = full ]; then count=0; else count='[1-9][0-9]*'; fi; \
+	  grep -E "watch timer: .* $$count host reschedule\(s\) via stub" $$log; \
+	  $(SUITE_MAKE) --no-print-directory $(2) SERIAL=$$log; \
+	done
+endef
+
+# 2. Guest guards and host preemption under CPU contention.
+sched-preempt:
+	$(SUITE_MAKE) KLET_KERNEL=schedk linux
+	$(SUITE_MAKE) KLET_KERNEL=schedk SCHED_MODE=preempt SCHED_RUNMODE=preempt stage-sched initramfs
+	$(call run_preemption_modes,sched-preempt,check-sched-preempt)
 
 # 3. Fair: the sandbox's share of the processors, with 1, 50 and 50+overstayer.
 sched-fair:
@@ -347,50 +342,42 @@ check-sched-fpu:
 	if [ $$rc -eq 0 ]; then echo "make sched-fpu: PASS"; else echo "make sched-fpu: FAIL"; fi; \
 	exit $$rc
 
-check-sched-coop:
+# The first snapshot logged after "begin" may have been read before it.
+# Use the second as the baseline and require both counters to advance before "end".
+check-sched-preempt:
 	@rc=0; \
-	for f in $(SCHED_COOP_ON) $(SCHED_COOP_OFF) $(SCHED_COOP_OVER); do \
-	  echo "--- $$f"; grep -E 'STATS|SCHED-RESULT coop|competitor rounds|SIB-USEC|KLET-USEC|runnable task' $$f | sed 's/\r$$//'; \
+	awk ' \
+	  /SCHED-CONTENTION begin/ { active = 1 } \
+	  active && /^RUN-SCHED: progress [0-9]+ [0-9]+[[:space:]]*$$/ { \
+	    last0 = $$3 + 0; last1 = $$4 + 0; \
+	    if (++samples == 2) { first0 = last0; first1 = last1 } \
+	  } \
+	  active && /SCHED-CONTENTION end/ { active = 0; done = 1 } \
+	  END { \
+	    if (!done || samples < 3 || last0 <= first0 || last1 <= first1) { \
+	      print "  BAD     missing competitor progress during guest contention"; exit 1; \
+	    } \
+	    print "  ok      competitor rounds during guest contention:", last0-first0, last1-first1; \
+	  }' $(SERIAL) || rc=1; \
+	for pat in 'SCHED-IDLE bootstrap ok calls=0' 'SCHED-IDLE retry ok calls=1' \
+	           'SCHED-KICK high priority ran first' 'SCHED-EVENT handled before user reentry' \
+	           'SCHED-RESULT preempt' 'SCHED-DONE' 'kernelet: stopped, exit code 0' \
+	           '^RUN-SCHED: the holder \(pid [0-9]+\) exited 0[[:space:]]*$$' \
+	           '^INIT: /tests/10-sched exited 0[[:space:]]*$$' \
+	           'competitor 0 cpus=0-0 rounds=[1-9]' 'competitor 1 cpus=1-1 rounds=[1-9]'; do \
+	  grep -E "$$pat" $(SERIAL) || { echo "  MISSING $$pat"; rc=1; }; \
 	done; \
-	bon=$$(grep -o 'bad_preempt=[0-9]*' $(SCHED_COOP_ON) | tail -1 | cut -d= -f2); \
-	boff=$$(grep -o 'bad_preempt=[0-9]*' $(SCHED_COOP_OFF) | tail -1 | cut -d= -f2); \
-	bovr=$$(grep -o 'bad_preempt=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	fy=$$(grep -o 'forced_yields=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	dus=$$(grep -o 'longest_defer_us=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	stolen=$$(grep -o 'stolen_ms=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	gap=$$(grep -o 'longest_tick_gap_us=[0-9]*' $(SCHED_COOP_OVER) | tail -1 | cut -d= -f2); \
-	if [ "$${bon:-1}" -eq 0 ]; then \
-	  echo "  ok      with the mirror on, 0 involuntary deschedules of a carrier in a critical section"; \
-	else echo "  BAD     with the mirror on, $$bon involuntary deschedule(s) in a critical section"; rc=1; fi; \
-	echo "  info    with the mirror off: $$boff involuntary deschedule(s) in a critical section"; \
-	if [ "$${boff:-0}" -gt 0 ]; then \
-	  echo "  ok      the mirror is what makes the difference (off: $$boff, on: $$bon)"; \
-	else echo "  info    the control run also saw 0; the host did not preempt a critical section"; fi; \
-	if [ "$${fy:-0}" -gt 0 ]; then \
-	  echo "  ok      the overstayer was forced to yield $$fy time(s)"; \
-	else echo "  BAD     the overstayer was never forced to yield"; rc=1; fi; \
-	echo "  info    the overstayer boot's longest deferral was $$dus us, measured in wall clock;" \
-	     "its carriers spent $${stolen:-?} ms off a processor while running kernelet code (stolen_ms)," \
-	     "and the longest gap between two watch ticks was $${gap:-?} us"; \
-	if [ "$${dus:-999999}" -le 4000 ]; then \
-	  echo "  ok      no critical section kept a processor for more than 4000 us (longest deferral $$dus us)"; \
-	else echo "  BAD     a critical section kept a processor for $$dus us"; rc=1; fi; \
-	if [ "$${bovr:-1}" -eq 0 ]; then \
-	  echo "  ok      even with an overstayer, 0 involuntary deschedules in a critical section"; \
-	else echo "  BAD     with an overstayer, $$bovr involuntary deschedule(s)"; rc=1; fi; \
-	for f in $(SCHED_COOP_ON) $(SCHED_COOP_OFF) $(SCHED_COOP_OVER); do \
-	  for pat in $(CHECK_BAD); do \
-	    if grep -qF "$$pat" $$f; then echo "  BAD     $$f contains $$pat"; rc=1; fi; \
-	  done; \
-	  $(call CHECK_UNLOAD,$$f); \
+	for pat in $(CHECK_BAD) 'SCHED: the reaper gave up waiting'; do \
+	  if grep -qF "$$pat" $(SERIAL); then echo "  BAD     the log contains $$pat"; rc=1; fi; \
 	done; \
-	if [ $$rc -eq 0 ]; then echo "make sched-coop: PASS"; else echo "make sched-coop: FAIL"; fi; \
+	$(call CHECK_UNLOAD,$(SERIAL)); \
+	if [ $$rc -eq 0 ]; then echo "make sched-preempt: PASS"; else echo "make sched-preempt: FAIL"; fi; \
 	exit $$rc
 
 check-sched-fair:
 	@rc=0; \
 	for f in $(SCHED_FAIR1) $(SCHED_FAIR50) $(SCHED_FAIR50O); do \
-	  echo "--- $$(basename $$f)"; grep -E 'SIB-USEC|KLET-USEC|competitor rounds|runnable task|STATS|SCHED-RESULT fair' $$f | sed 's/\r$$//'; \
+	  echo "--- $$(basename $$f)"; grep -E 'SIB-USEC|KLET-USEC|competitor .* rounds=|sampled_runnable_carriers_max=|STATS|SCHED-RESULT fair' $$f | sed 's/\r$$//'; \
 	done; \
 	s1=$$(grep -o 'SIB-USEC [0-9]*' $(SCHED_FAIR1) | tail -1 | awk '{print $$2}'); \
 	s2=$$(grep -o 'SIB-USEC [0-9]*' $(SCHED_FAIR50) | tail -1 | awk '{print $$2}'); \
@@ -415,10 +402,16 @@ check-sched-fair:
 	  echo "  ok      and it is close to the ideal of one of the two shared processors"; \
 	else echo "  BAD     the sibling's share is $$2 processors, not close to 1"; rc=1; fi; \
 	for f in $(SCHED_FAIR1) $(SCHED_FAIR50) $(SCHED_FAIR50O); do \
-	  n=$$(grep -o 'at most [0-9]* runnable' $$f | tail -1 | awk '{print $$3}'); \
-	  if [ "$${n:-99}" -le 3 ]; then \
-	    echo "  ok      $$(basename $$f): the host never saw more than $$n runnable task(s) of the sandbox"; \
-	  else echo "  BAD     $$(basename $$f): the host saw $$n runnable tasks of the sandbox"; rc=1; fi; \
+	  case "$$f" in \
+	    "$(SCHED_FAIR1)") expected='tasks=1 overstayer=false' ;; \
+	    "$(SCHED_FAIR50)") expected='tasks=50 overstayer=false' ;; \
+	    "$(SCHED_FAIR50O)") expected='tasks=50 overstayer=true' ;; \
+	  esac; \
+	  for pat in "SCHED-RESULT fair $$expected" 'SCHED-DONE' 'kernelet: stopped, exit code 0' \
+	             'the holder \(pid [0-9]+\) exited 0' 'sampled_runnable_carriers_max=[1-9]' \
+	             'competitor 0 cpus=0-1 rounds=[1-9]'; do \
+	    grep -qE "$$pat" $$f || { echo "  MISSING $$(basename $$f): $$pat"; rc=1; }; \
+	  done; \
 	  $(call CHECK_UNLOAD,$$f); \
 	  for pat in $(CHECK_BAD); do \
 	    if grep -qF "$$pat" $$f; then echo "  BAD     $$(basename $$f) contains $$pat"; rc=1; fi; \
@@ -493,6 +486,7 @@ check-mem-log:
 # preemption guard is legal, and PROT_NONE goes through the withheld set.
 mem-func:
 	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=func" MEM_LOG=func
+	@grep -qF 'MEM-CHECK ok IRQ replaces the active space under a preemption guard' $(MEM_LOGDIR)/func.log
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=func
 
 # E5: Linux sleeps during vm_map while the guest task retains its spin lock.
@@ -695,87 +689,54 @@ probe:
 	$(SUITE_MAKE) --no-print-directory check-probe-klet-kill || rc=1; \
 	if [ $$rc -eq 0 ]; then echo "make probe: PASS"; else echo "make probe: FAIL"; fi; exit $$rc
 
-# Two boots, both with preempt=none so that Linux will not preempt kernel code:
-# first the control with the watch timer off, then the real run with it on.
-YIELD_CMDLINE := console=ttyS0 panic=-1 preempt=none rcupdate.rcu_cpu_stall_timeout=3
-YIELD_OFF_LOG := $(BUILD)/serial-yield-off.log
-
+# Keep the RCU stall timeout shorter than the yield workload.
+yield: override KERNEL_CMDLINE += rcupdate.rcu_cpu_stall_timeout=3
 yield:
 	$(SUITE_MAKE) KLET_KERNEL=yieldk linux
-	$(SUITE_MAKE) KLET_KERNEL=yieldk WATCH=0 stage-yield initramfs
-	$(SUITE_MAKE) run KERNEL_CMDLINE="$(YIELD_CMDLINE)" TIMEOUT=$(call boot_timeout,180)
-	cp $(SERIAL) $(YIELD_OFF_LOG)
-	$(SUITE_MAKE) KLET_KERNEL=yieldk WATCH=1 stage-yield initramfs
-	$(SUITE_MAKE) run KERNEL_CMDLINE="$(YIELD_CMDLINE)" TIMEOUT=$(call boot_timeout,180)
-	cp $(SERIAL) $(BUILD)/serial-yield-on.log
-	@$(SUITE_MAKE) --no-print-directory check-yield-log
+	$(SUITE_MAKE) KLET_KERNEL=yieldk stage-yield initramfs
+	$(call run_preemption_modes,yield,check-yield-log)
 
 # Everything the log must contain, and everything it must not.
 CHECK_BAD := 'BUG:' 'Oops' 'WARNING:' 'Call Trace' 'switching to a task already running'
 
-# The control boot (tick off) is expected to starve the competitor, so it is
-# reported rather than asserted; the real boot (tick on) is asserted.
+# Allow less than four 250 ms reporting periods between observations.
+YIELD_MAX_GAP_MS := 1000
+
 check-yield-log:
-	@test -f $(YIELD_OFF_LOG) || { echo "check-log: no $(YIELD_OFF_LOG)"; exit 1; }
-	@test -f $(SERIAL) || { echo "check-log: no $(SERIAL)"; exit 1; }
-	@echo "=== control boot: preempt=none, watch timer OFF ================="
-	@sed -n '/INIT: loading endovisor.ko/,$$p' $(YIELD_OFF_LOG) | sed 's/\r$$//'
-	@echo "=== real boot: preempt=none, watch timer ON ====================="
-	@sed -n '/INIT: loading endovisor.ko/,$$p' $(SERIAL) | sed 's/\r$$//'
-	@echo "================================================================"
-	@echo "--- the two checksums -------------------------------------------"
-	@grep -ho 'yield: checksum 0x[0-9a-f]*' $(YIELD_OFF_LOG) $(SERIAL) | sed 's/^/  kernelet  /'
-	@grep -ho 'competitor reference checksum 0x[0-9a-f]*' $(YIELD_OFF_LOG) $(SERIAL) | sed 's/^/  reference /'
 	@rc=0; \
-	off=$$(grep -ho 'yield: checksum 0x[0-9a-f]*' $(YIELD_OFF_LOG) | head -1 | sed 's/.*0x//'); \
-	on=$$(grep -ho 'yield: checksum 0x[0-9a-f]*' $(SERIAL) | head -1 | sed 's/.*0x//'); \
-	ref=$$(grep -ho 'competitor reference checksum 0x[0-9a-f]*' $(SERIAL) | head -1 | sed 's/.*0x//'); \
-	test -n "$$on" && echo "  ok      the kernelet computed a checksum with the watch on" || \
-	  { echo "  MISSING the kernelet's checksum with the watch on"; rc=1; }; \
-	if [ -n "$$on" ] && [ "$$on" = "$$off" ]; then \
-	  echo "  ok      checksum identical with the watch on and off ($$on)"; \
-	else echo "  BAD     checksum differs: watch on $$on, watch off $$off"; rc=1; fi; \
-	if [ -n "$$on" ] && [ "$$on" = "$$ref" ]; then \
+	sum=$$(grep -o 'yield: checksum 0x[0-9a-f]*' $(SERIAL) | head -1 | sed 's/.*0x//'); \
+	ref=$$(grep -o 'competitor reference checksum 0x[0-9a-f]*' $(SERIAL) | head -1 | sed 's/.*0x//'); \
+	if [ -n "$$sum" ] && [ "$$sum" = "$$ref" ]; then \
 	  echo "  ok      checksum identical to the user-space reference ($$ref)"; \
-	else echo "  BAD     checksum differs from the reference: $$on vs $$ref"; rc=1; fi; \
-	y=$$(grep -o '[0-9]* voluntary yield(s)' $(SERIAL) | tail -1 | sed 's/ .*//'); \
-	u=$$(grep -o '[0-9]* upcall(s)' $(SERIAL) | tail -1 | sed 's/ .*//'); \
-	if [ -n "$$y" ] && [ "$$y" -ge 100 ]; then \
-	  echo "  ok      the kernelet gave the processor back $$y time(s), after $$u virtual-interrupt upcall(s)"; \
-	else echo "  BAD     the kernelet gave the processor back only $${y:-0} time(s)"; rc=1; fi; \
-	yoff=$$(grep -o '[0-9]* voluntary yield(s)' $(YIELD_OFF_LOG) | tail -1 | sed 's/ .*//'); \
-	uoff=$$(grep -o '[0-9]* upcall(s)' $(YIELD_OFF_LOG) | tail -1 | sed 's/ .*//'); \
-	if [ "$${uoff:-0}" -eq 0 ] && [ "$${yoff:-0}" -le 5 ]; then \
-	  echo "  ok      the control boot took 0 upcalls and yielded only $${yoff:-0} time(s), during setup"; \
-	else echo "  BAD     the control boot yielded $$yoff times and took $$uoff upcalls"; rc=1; fi; \
-	gon=$$(sed 's/\r$$//' $(SERIAL) | grep -o 'competitor progress .* at t+[0-9]*ms' | sed 's/.*t+//;s/ms//' | awk 'NR>1{d=$$1-p; if(d>m)m=d} {p=$$1} END{print m+0}'); \
-	goff=$$(sed 's/\r$$//' $(YIELD_OFF_LOG) | grep -o 'competitor progress .* at t+[0-9]*ms' | sed 's/.*t+//;s/ms//' | awk 'NR>1{d=$$1-p; if(d>m)m=d} {p=$$1} END{print m+0}'); \
-	echo "  info    longest gap between the competitor's reports: $${gon}ms with the watch on, $${goff}ms with it off"; \
-	if [ "$${gon:-99999}" -lt 1000 ]; then \
-	  echo "  ok      the competitor never stalled for a second with the watch on"; \
-	else echo "  BAD     the competitor stalled for $${gon}ms with the watch on"; rc=1; fi; \
-	if [ "$${goff:-0}" -ge 1000 ]; then \
-	  echo "  ok      the competitor stalled for $${goff}ms with the watch off (the control)"; \
-	else echo "  BAD     the control did not starve the competitor ($${goff}ms)"; rc=1; fi; \
-	son=$$(grep -c 'rcu:.*stall' $(SERIAL) || true); \
-	soff=$$(grep -c 'rcu:.*stall' $(YIELD_OFF_LOG) || true); \
-	echo "  info    RCU stall reports: $$son with the watch on, $$soff with it off"; \
-	if [ "$$son" -eq 0 ]; then echo "  ok      no RCU stall with the watch on"; \
-	else echo "  BAD     RCU stalled with the watch on"; rc=1; fi; \
-	for pat in 'INIT: unloading endovisor' 'INIT: done'; do \
-	  if grep -qF "$$pat" $(SERIAL); then echo "  ok      $$pat"; \
-	  else echo "  MISSING $$pat"; rc=1; fi; \
+	else echo "  BAD     checksum differs from the reference: $$sum vs $$ref"; rc=1; fi; \
+	awk -v limit=$(YIELD_MAX_GAP_MS) ' \
+	  function sample(t, gap) { \
+	    gap = t - previous; \
+	    if (gap < 0 || finished) invalid = 1; \
+	    if (gap > longest) longest = gap; \
+	    previous = t; \
+	  } \
+	  BEGIN { previous = 0 } \
+	  /competitor progress [0-9]+\/[0-9]+ at t\+[0-9]+ms/ { \
+	    sub(/^.* at t\+/, ""); sample($$0 + 0); reports++; \
+	  } \
+	  /competitor reference checksum 0x[0-9a-f]+ after [0-9]+ ms, [0-9]+ progress line/ { \
+	    sub(/^.* after /, ""); sample($$1); expected = $$3; finished = 1; \
+	  } \
+	  END { \
+	    printf "  info    longest competitor gap %d ms (limit < %d ms, %d reports)\n", longest, limit, reports; \
+	    invalid = invalid || !finished || reports != expected || reports < 2; \
+	    if (invalid) \
+	      print "  BAD     missing or inconsistent competitor timestamps"; \
+	    exit (invalid || longest >= limit); \
+	  }' $(SERIAL) || rc=1; \
+	for pat in 'yield: stolen_ns=[1-9]' 'kernelet: stopped, exit code 0' 'INIT: done'; do \
+	  grep -E "$$pat" $(SERIAL) || { echo "  MISSING $$pat"; rc=1; }; \
 	done; \
-	$(call CHECK_UNLOAD,$(YIELD_OFF_LOG)); \
+	for pat in $(CHECK_BAD) 'rcu:.*stall' 'sched_setaffinity.*failed'; do \
+	  if grep -q "$$pat" $(SERIAL); then echo "  BAD     the log contains $$pat"; rc=1; fi; \
+	done; \
 	$(call CHECK_UNLOAD,$(SERIAL)); \
-	for f in $(YIELD_OFF_LOG) $(SERIAL); do \
-	  for pat in $(CHECK_BAD); do \
-	    if grep -qF "$$pat" $$f; then \
-	      echo "  BAD     $$(basename $$f) contains $$pat"; \
-	      grep -nF "$$pat" $$f | head -3; rc=1; \
-	    else echo "  ok      $$(basename $$f): no $$pat"; fi; \
-	  done; \
-	done; \
 	if [ $$rc -eq 0 ]; then echo "make yield: PASS"; else echo "make yield: FAIL"; fi; \
 	exit $$rc
 

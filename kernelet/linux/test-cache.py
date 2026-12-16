@@ -19,7 +19,7 @@ class LinuxCacheTest(unittest.TestCase):
         root = Path(self.temporary.name)
         self.args = argparse.Namespace(tree=root / "built", cache=root / "cache",
                                        fragment=root / "config", patches=root / "patches",
-                                       version="6.12", arch="x86_64")
+                                       version=Path(__file__).with_name("version").read_text().strip(), arch="x86_64")
         self.args.fragment.write_text("CONFIG_SMP=y\n")
         self.args.patches.mkdir()
         (self.args.patches / "hooks.patch").write_text("patch contents")

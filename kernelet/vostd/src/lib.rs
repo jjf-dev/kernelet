@@ -85,7 +85,7 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
     cpu::init(args.nr_vcpus as usize);
     // A vCPU starts with its interrupts masked; the record can be found now,
     // so an upcall can be taken.
-    task::preempt::cpu_local::set_irq_off(false);
+    task::preempt::cpu_local::unmask_without_delivery();
 
     time::init(args.tsc_khz);
     // SAFETY: The host retains the immutable page table until all carriers exit.
@@ -148,7 +148,7 @@ pub(crate) unsafe extern "C" fn kernelet_entry(
 pub(crate) unsafe extern "C" fn vcpu_entry(id: u64) {
     // A vCPU starts with its interrupts masked; vCPU 0 has published the host
     // offsets, so this one's record can be found, and an upcall taken.
-    task::preempt::cpu_local::set_irq_off(false);
+    task::preempt::cpu_local::unmask_without_delivery();
     crate::early_println!("vOSTD: virtual CPU {} up", id);
     boot::smp::run_ap_entry();
     task::scheduler::vcpu_idle_loop()

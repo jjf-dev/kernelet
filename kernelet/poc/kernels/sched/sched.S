@@ -6,7 +6,7 @@
 # runs out of registers only. The kernel proper puts a role in %rdi before the
 # first entry to user mode.
 #
-#   rdi = 0            be CPU-bound and yield through a system call
+#   rdi = 0            spin in user mode without making any system calls
 #   rdi = 2            the switch measurement: yield in a tight loop, timing
 #                      each yield from user mode with rdtsc, and pass the last
 #                      one's cycles to the kernel in rsi on the next yield
@@ -29,12 +29,7 @@ _start:
 
 	# --- a plain CPU-bound tenant thread ---------------------------------
 cpu_loop:
-	movq	$3000, %rax		# yield
-	syscall
-	movl	$400000, %ecx		# then burn some user time
-burn:
-	decl	%ecx
-	jnz	burn
+	pause
 	jmp	cpu_loop
 
 	# --- the switch measurement -------------------------------------------

@@ -27,32 +27,10 @@
  *                          syscall hook: -> coroutine
  *   read(sandbox_fd, &exit, sizeof(exit)) ...
  *
- * Three rules the code exists to keep:
- *
- *  - no kernelet code runs on a carrier's Linux stack;
- *  - no Linux function runs on a kernelet stack. What the endovisor runs there
- *    is the stub of each service: the C wrapper the service table points at
- *    (klet_svc_log_write, klet_svc_vm_map, ..., and klet_svc_enter or
- *    klet_svc_enter5 behind it), which finds the carrier through `current`,
- *    packs the arguments and calls klet_run_on_linux_stack, the few
- *    instructions that move to the Linux stack and call klet_svc_body there;
- *    on the way back, every stub looks at the carrier's `doomed` mark (a fatal
- *    signal the body found pending) and leaves the kernelet for good if it is
- *    set, and the wrappers of vm_wait, vcpu_yield and stop also leave for
- *    good if the sandbox is stopping or dying, or (stop) always; user_run and
- *    klet_leave, which take the mirror off Linux's
- *    preemption count and switch to the Linux stack; klet_yield_body and
- *    klet_evict_leave, the same for the yield and exit stubs; klet_coro_main,
- *    which calls the kernelet's entry point on a vCPU's first coroutine and
- *    leaves if it ever returns; and, once, on the first log line,
- *    klet_measure_switch's timing loop. None of it calls a function of the
- *    Linux kernel: what it uses of Linux are the header helpers compiled into
- *    the module itself (`current`, the preemption count, the interrupt flag,
- *    the time-stamp counter, the signal bits), and a warning it would print
- *    waits for the Linux stack (see mirror_fault_pc); and
- *  - nothing the kernelet writes decides how much the endovisor changes Linux's
- *    own state. The mirrored preemption count is un-mirrored by measuring
- *    Linux's count, not by believing the kernelet's `masked`.
+ * A carrier switches stacks at the host boundary. Service wrappers save the
+ * guest stack, run klet_svc_body on the Linux stack and check for eviction
+ * before returning. Guest guards stay with the vCPU across these calls and
+ * across Linux context switches.
  *
  * Also here, because they belong to the sandbox and end with its carriers: the
  * kernelet-stack pool, and the kernelet's heap, kmalloc with a table of every
@@ -86,6 +64,7 @@
 
 #include <asm/asm.h>
 #include <asm/cpufeature.h>
+#include <asm/cpuid/types.h>
 #include <asm/fpu/api.h>
 #include <asm/fpu/xstate.h>
 #include <asm/fsgsbase.h>
@@ -161,7 +140,6 @@ struct klet_carrier *klet_carrier_new(struct klet_inst *inst, int vcpu)
 	c->hooks = klet_carrier_hooks;
 	c->inst = inst;
 	c->vcpu = vcpu;
-	c->mirror_fault_pc = -1;
 	refcount_set(&c->refs, 1);
 	INIT_LIST_HEAD(&c->link);
 	init_waitqueue_head(&c->idle_wq);
@@ -618,64 +596,6 @@ unsigned int klet_kstack_pool_destroy(struct klet_inst *inst,
 }
 
 /* ------------------------------------------------------------------ */
-/* The mirror                                                         */
-/* ------------------------------------------------------------------ */
-
-/*
- * On the way into kernelet code: remember what Linux's preemption count is now,
- * and put back whatever the kernelet had raised it by when it last left.
- */
-static void klet_mirror_in(struct klet_carrier *c)
-{
-	c->pc_base = preempt_count();
-	if (c->excess > 0) {
-		preempt_count_add(c->excess);
-		c->excess = 0;
-	}
-}
-
-/*
- * On the way out of kernelet code, in task context: whatever Linux's count is
- * above what it was on the way in is the kernelet's, so take it off. Remember it
- * unless the carrier is leaving the kernelet for good.
- *
- * Measuring Linux's count rather than reading the kernelet's `masked` is
- * deliberate: a kernelet that wrote a wrong depth could otherwise make the
- * endovisor corrupt Linux's per-processor state.
- */
-static void klet_mirror_out(struct klet_carrier *c, bool forever)
-{
-	int now = preempt_count();
-	int excess = now - c->pc_base;
-
-	/*
-	 * The mirror is boolean: the kernelet raises Linux's count by exactly one
-	 * when it enters a critical section and lowers it when it leaves, however
-	 * deeply its own guards nest, because Linux has only eight bits for the
-	 * count and 256 nested guards would spill into its soft-interrupt field.
-	 * So the only legal values here are 0 and 1, and anything else means the
-	 * kernelet has corrupted host state: stop it rather than guess.
-	 */
-	if (excess < 0 || excess > 1) {
-		/*
-		 * Re-normalise rather than guess. Linux's count is the endovisor's
-		 * business: whatever the kernelet did to it, what leaves here must be
-		 * exactly what came in, or the next sleep in this service is a
-		 * "scheduling while atomic" and the processor's count is wrong for
-		 * every task that follows.
-		 */
-		atomic_inc(&c->inst->n.mirror_faults);
-		c->mirror_fault_pc = now;
-		preempt_count_set(c->pc_base);
-		c->excess = 0;
-		return;
-	}
-	if (excess > 0)
-		preempt_count_sub(excess);
-	c->excess = forever ? 0 : excess;
-}
-
-/* ------------------------------------------------------------------ */
 /* The coroutine                                                      */
 /* ------------------------------------------------------------------ */
 
@@ -685,33 +605,12 @@ static void klet_enter(struct klet_carrier *c, u64 run_ret)
 	c->run_ret = run_ret;
 	c->state = KLET_RUNNING;
 	c->depth = 0;
-	c->strike1_ns = 0;
-	/*
-	 * The invariant the whole mirror rests on: when a carrier passes from
-	 * endovisor code into kernelet code, none of Linux's preemption count is the
-	 * kernelet's.
-	 */
-	if (c->excess != 0)
-		pr_warn_once(
-			"kernelet: entering the kernelet with %d borrowed from Linux's preempt count\n",
-			c->excess);
-	klet_mirror_in(c);
-	klet_watch_arm(c);
 	klet_switch(&c->linux_sp, c->coro_sp);
-
-	/* Back on the Linux stack, where a warning may be printed. */
-	if (unlikely(c->mirror_fault_pc >= 0)) {
-		pr_warn_once(
-			"kernelet: Linux's preempt count was %d, expected %d or %d; re-normalised\n",
-			c->mirror_fault_pc, c->pc_base, c->pc_base + 1);
-		c->mirror_fault_pc = -1;
-	}
 }
 
 /* Runs on a kernelet stack: gives control back to the Linux stack. */
 static void klet_leave(struct klet_carrier *c, enum klet_cstate state)
 {
-	klet_mirror_out(c, state == KLET_DEAD);
 	c->state = state;
 	klet_switch(&c->coro_sp, c->linux_sp);
 }
@@ -732,35 +631,11 @@ void klet_coro_main(struct klet_carrier *c)
 }
 
 /*
- * Called from klet_yield_stub, on the current kernelet stack, with every register
- * of the interrupted kernelet code saved above us. All it does is leave the
- * kernelet stack, exactly as a service stub does, so that Linux's scheduler runs
- * where Linux expects to be.
- *
- * Returns the instruction pointer to go back to, or zero if the kernelet died
- * while we were away, in which case the stub must not resume it.
- */
-unsigned long klet_yield_body(void)
-{
-	struct klet_carrier *c = klet_current_carrier();
-	struct klet_svc_args args = { .op = KLET_SVC_VCPU_YIELD };
-	unsigned long ip = c->yield_ip;
-
-	klet_run_on_linux_stack(c->linux_sp, &args);
-	if (args.ret || READ_ONCE(c->doomed))
-		return 0;
-	return ip;
-}
-
-/*
  * Called from klet_exit_stub, on a kernelet stack, after the eviction sweep
  * pointed the interrupted instruction pointer at the stub. The only thing left to
  * do is the ordinary switch back, with a flag that says "do not come back".
  *
- * Note that the evicted kernelet may have been holding guards, so Linux's
- * preemption count may be above what it was when the carrier entered. klet_leave
- * takes the whole difference off and does not remember it, which is what makes
- * eviction safe from a critical section.
+ * Guest guards belong to the abandoned vCPU and require no host cleanup.
  */
 void klet_evict_leave(void)
 {
@@ -1788,37 +1663,6 @@ static void klet_do_vcpu_idle(struct klet_carrier *c, u64 deadline_ns)
 	atomic_or(KLET_VIRQ_TICK, &c->vrec.pending);
 }
 
-/*
- * Gives the CPU back.
- *
- * Which of the two calls does the work depends on the preemption model, and with
- * CONFIG_PREEMPT_DYNAMIC that is a boot parameter:
- *
- *  - `preempt=none` and `preempt=voluntary` enable the cond_resched static call,
- *    so cond_resched() is __cond_resched() and reschedules.
- *  - `preempt=full` *disables* it (__static_call_return0), because Linux already
- *    preempts on the way out of the interrupt; cond_resched() then returns 0
- *    without doing anything, and the schedule() below is what yields.
- *  - Without CONFIG_PREEMPT_DYNAMIC and with CONFIG_PREEMPTION=y, cond_resched()
- *    compiles to a literal `return 0`, so again only the schedule() works.
- *
- * By the time this runs, the service prologue has already taken the kernelet's
- * mirrored depth off Linux's preemption count, so schedule() is legal here even
- * when the kernelet is deep inside a critical section. That is what makes the
- * forced yield possible.
- */
-static void klet_do_yield(struct klet_carrier *c)
-{
-	if (c->forced) {
-		c->forced = false;
-		atomic_inc(&c->inst->n.forced_yields);
-	} else {
-		atomic_inc(&c->inst->n.yields);
-	}
-	if (!cond_resched() && need_resched())
-		schedule();
-}
-
 /* ------------------------------------------------------------------ */
 /* Floating-point state                                               */
 /* ------------------------------------------------------------------ */
@@ -1882,7 +1726,8 @@ int __init klet_fpu_init(void)
 	{
 		u32 size, offset, flags, unused;
 
-		cpuid_count(XSTATE_CPUID, bit, &size, &offset, &flags, &unused);
+		cpuid_count(CPUID_LEAF_XSTATE, bit, &size, &offset, &flags,
+			    &unused);
 		if (!size || offset < sizeof(struct xregs_state) ||
 		    offset > PAGE_SIZE || size > PAGE_SIZE - offset) {
 			pr_err("kernelet: xfeature %d does not fit the FPU staging page\n",
@@ -1991,32 +1836,16 @@ load:
 	fpregs_unlock();
 }
 
-/*
- * The prologue and epilogue that bracket every service, on the carrier's Linux
- * stack:
- *
- *  - while depth is above zero the carrier is inside the host, which is exactly
- *    when the watch timer and the eviction sweep must leave its instruction
- *    pointer alone;
- *  - the kernelet's mirrored preemption count comes off on the way in and goes
- *    back on the way out, so a service may sleep even if the kernelet called it
- *    under a guard.
- *
- * Coming back into kernelet code, the epilogue also makes sure this processor
- * is being watched. That is how the yield stub gets the watch re-armed after
- * its schedule(), possibly on a different CPU.
- */
+// Keep the watch timer and eviction sweep out of host services.
+// A Linux service may sleep even when its guest caller holds a guard.
 static inline void klet_svc_prologue(struct klet_carrier *c)
 {
-	c->depth++;
-	klet_mirror_out(c, false);
+	WRITE_ONCE(c->depth, c->depth + 1);
 }
 
 static inline void klet_svc_epilogue(struct klet_carrier *c)
 {
-	klet_watch_arm(c);
-	klet_mirror_in(c);
-	c->depth--;
+	WRITE_ONCE(c->depth, c->depth - 1);
 }
 
 /* The one function every service stub lands in, always on the Linux stack. */
@@ -2027,10 +1856,6 @@ void klet_svc_body(struct klet_svc_args *args)
 	klet_svc_prologue(c);
 	if (args->op != KLET_SVC_NOP)
 		atomic64_inc(&c->inst->service_calls);
-	/* Counted for the tests: a memory service the kernelet called with its
-	 * mirror raised, which the prologue has just lifted. */
-	if (args->op >= KLET_SVC_VM_CREATE && c->excess > 0)
-		atomic64_inc(&c->inst->mem_stats->lifted);
 
 	switch (args->op) {
 	case KLET_SVC_NOP:
@@ -2083,13 +1908,6 @@ void klet_svc_body(struct klet_svc_args *args)
 		break;
 	case KLET_SVC_VCPU_IDLE:
 		klet_do_vcpu_idle(c, args->a0);
-		break;
-	case KLET_SVC_VCPU_YIELD:
-		klet_do_yield(c);
-		/* Eviction still wins: tell the stub not to resume. */
-		args->ret = (c->inst->stopped || c->inst->dying || c->evicted) ?
-				    1 :
-				    0;
 		break;
 	case KLET_SVC_VCPU_ON_SPIN:
 		klet_do_on_spin(c);
@@ -2355,17 +2173,6 @@ static void klet_svc_vcpu_idle(u64 deadline_ns)
 	klet_svc_enter(KLET_SVC_VCPU_IDLE, deadline_ns, 0, 0);
 }
 
-static void klet_svc_vcpu_yield(void)
-{
-	struct klet_carrier *c = klet_current_carrier();
-
-	if (klet_svc_enter(KLET_SVC_VCPU_YIELD, 0, 0, 0)) {
-		/* The sandbox died while we were away. Abandon the coroutine. */
-		for (;;)
-			klet_leave(c, KLET_DEAD);
-	}
-}
-
 static void klet_svc_vcpu_on_spin(void)
 {
 	klet_svc_enter(KLET_SVC_VCPU_ON_SPIN, 0, 0, 0);
@@ -2402,7 +2209,6 @@ static u64 klet_svc_user_run(struct klet_user_ctx *ctx)
 		return KLET_RUN_KERNEL_EVENT;
 	}
 
-	klet_mirror_out(c, false);
 	klet_switch(&c->coro_sp, c->linux_sp);
 	return c->run_ret;
 }
@@ -2445,7 +2251,6 @@ const struct klet_services klet_services = {
 	.vcpu_boot = klet_svc_vcpu_boot,
 	.vcpu_kick = klet_svc_vcpu_kick,
 	.vcpu_idle = klet_svc_vcpu_idle,
-	.vcpu_yield = klet_svc_vcpu_yield,
 	.vcpu_on_spin = klet_svc_vcpu_on_spin,
 	.fpu_save = klet_svc_fpu_save,
 	.fpu_load = klet_svc_fpu_load,

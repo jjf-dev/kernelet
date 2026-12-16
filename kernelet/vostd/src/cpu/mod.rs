@@ -115,9 +115,8 @@ pub unsafe trait PinCurrentCpu {
     }
 }
 
-// SAFETY: a guard that enforces the atomic mode masks virtual interrupts and
-// raises the host's preemption count, so the carrier is neither preempted by the
-// kernelet's scheduler nor involuntarily by the host's.
+// SAFETY: Both guard kinds prevent a guest task switch. Linux may
+// migrate the carrier without changing which vCPU it runs.
 unsafe impl<T: InAtomicMode> PinCurrentCpu for T {}
 unsafe impl PinCurrentCpu for dyn InAtomicMode + '_ {}
 

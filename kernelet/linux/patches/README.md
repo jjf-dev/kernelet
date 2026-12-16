@@ -1,7 +1,7 @@
 # patches: the carrier hooks
 
-`0001-carrier-hooks.patch` is the whole change to Linux v6.12 that a kernelet
-needs; everything else is the endovisor module. It adds, behind
+`0002-carrier-user-gs.patch` exports the x86 helpers for accessing the inactive GS base.
+`0001-carrier-hooks.patch` provides the other Linux v6.16 changes. It adds, behind
 `CONFIG_KERNELET`:
 
 - a `carrier_hooks` pointer in `struct task_struct` and a syscall-work bit, which
@@ -42,20 +42,21 @@ needs; everything else is the endovisor module. It adds, behind
   `kernel_clone` is no longer used: the carriers are the holder's children,
   made by `fork`; its export stays in the patch.
 
-It adds 223 lines (202 of them not blank) and removes none, counted with
-`git apply --numstat`.
+The endovisor also needs the FPU mask, the memory-encryption mask when present,
+and LSM-labelled inodes for its private address-space mount. These exports
+use Linux module namespaces to restrict access.
 
-The book explains the patch in chapter 7 (carrier hooks), `kernel_clone` in
-chapter 8 (carriers), the two address-space helpers in chapter 15, and the
-image loader's exports in chapter 5.
+The book explains the [carrier hooks and the image loader's exports](../../book/src/design/carrier-hooks.md#the-patch-hunk-by-hunk),
+[`kernel_clone`](../../book/src/design/carriers.md#a-carrier-is-born-by-fork-and-exec)
+and the [two address-space helpers](../../book/src/design/tenant-memory-on-linux-page-tables.md).
 
 ## How it is applied
 
-`make patch` at the top level applies it to `.build/linux-6.12` and is
+`make patch` at the top level applies it to `.build/linux-6.16` and is
 idempotent: a reverse dry run that succeeds means the patch is already in. It
-leaves a stamp, `.build/linux-6.12/.carrier-hooks-patch`, so it runs once per
+leaves a stamp, `.build/linux-6.16/.carrier-hooks-patch`, so it runs once per
 change of the patch file, and `make source` and `make linux` both go through
-it. The patch was generated with `diff -u` against pristine v6.12 files. A
+it. The patch was generated with `diff -u` against pristine v6.16 files. A
 tree that has an older version of the patch applied is not brought up to
 date by `make patch`: the reverse dry run of the new patch fails and the
 forward one finds most of it applied already. Apply the difference by hand

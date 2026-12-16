@@ -21,13 +21,13 @@ re_tsc = re.compile(r"tsc (\d+) kHz")
 # What each measurement is, and what it may honestly be set beside.
 NOTES = {
     "kernelet_yield_roundtrip_cycles":
-        "two kernelet kernel tasks yielding to each other on one vCPU; "
-        "two OSTD context switches, no system call, no address-space change",
+        "one rotation among three kernel tasks on one vCPU, normally three "
+        "OSTD context switches with no system call or address-space change",
     "kernelet_wake_same_vcpu_cycles":
         "a blocked level-0 kernelet task woken by a level-1 one on the same vCPU, "
         "timed from the waker's stamp to the woken task running",
     "kernelet_wake_other_vcpu_cycles":
-        "the same, woken from the other vCPU: the endovisor's kick and upcall",
+        "time from the latest timestamp on the other vCPU until the receiver samples the clock",
     "kernelet_user_switch_other_mm_cycles":
         "two tenant threads of two different tenant processes alternating on one "
         "vCPU through a yield system call, a round trip timed in user mode: per "
@@ -56,13 +56,11 @@ FAIR = [
      "apples to apples: both are user thread -> kernel -> other user thread in "
      "another address space, both counted from the same point in user mode"),
     ("kernelet_wake_other_vcpu_cycles", "linux_pipe_wake_other_cpu_cycles",
-     "roughly apples to apples: a cross-processor wake-up timed from the waker's "
-     "stamp to the woken side running. The Linux side also pays for a pipe write "
-     "and read, which the kernelet side does not"),
+     "the kernelet receiver sees only the latest timestamp when notifications "
+     "coalesce. The Linux measurement includes a pipe write and read"),
     ("kernelet_yield_roundtrip_cycles", "linux_process_yield_roundtrip_cycles",
-     "NOT apples to apples, and the most important number to read carefully: the "
-     "kernelet pair never leaves kernel mode and makes no system call, the Linux "
-     "pair makes two and changes address space"),
+     "three kernelet tasks rotate in kernel mode. The two Linux processes "
+     "make two system calls and change address space"),
 ]
 
 
@@ -151,10 +149,8 @@ def main(paths):
     sk = summarise("kernelet_yield_roundtrip_cycles")
     sl = summarise("linux_process_yield_roundtrip_cycles")
     if sk and sl:
-        print("  info    a kernelet task-switch round trip is %d cycles and a "
-              "Linux process yield round trip %d on the same machine; the first "
-              "does strictly less work, so read it as an upper bound on what the "
-              "kernelet's own scheduler costs, not as a speed-up" % (sk[0], sl[0]))
+        print("  info    a three-task kernelet rotation took %d cycles and a "
+              "two-process Linux yield round trip took %d cycles" % (sk[0], sl[0]))
     if rc == 0:
         print("  ok      every kernelet measurement has samples in all %d boot(s)" % len(paths))
     return rc

@@ -13,7 +13,7 @@ create-missing = false
 use-default-preprocessors = false
 
 [output.html]
-site-url = "/kernelet-prototype/"
+site-url = "/kernelet/"
 additional-css = ["assets/book.css"]
 additional-js = ["assets/mermaid.min.js", "assets/mermaid-init.js"]
 

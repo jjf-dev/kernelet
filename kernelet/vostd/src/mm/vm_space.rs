@@ -24,6 +24,7 @@
 
 use alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 use core::{
+    cell::Cell,
     ops::Range,
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering},
 };
@@ -38,7 +39,6 @@ use super::{
 };
 use crate::{
     abi,
-    arch::mm::current_page_table_paddr,
     irq::DisabledLocalIrqGuard,
     prelude::Result,
     sync::SpinLock,
@@ -291,44 +291,22 @@ impl VmSpace {
         })
     }
 
-    /// Activates the space on the current virtual CPU: `vm_activate`, which
-    /// never sleeps. As on the tree, the vCPU keeps a reference to the space
-    /// it has active, and the previous one's is dropped here, which is why a
-    /// `VmSpace` may be dropped with interrupts off.
-    pub fn activate(self: &Arc<Self>, _guard: &DisabledLocalIrqGuard) {
-        let last = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
-        if last == Arc::as_ptr(self) {
+    /// Activates the space on this virtual CPU. The IRQ guard excludes
+    /// another activation until the host record and the owner agree.
+    pub fn activate(self: &Arc<Self>, guard: &DisabledLocalIrqGuard) {
+        if self.backend().is_active() {
             return;
         }
-        ACTIVATED.store(Arc::into_raw(Arc::clone(self)).expose_provenance());
+        // Keep the old space alive until vm_activate publishes the new id.
+        // The caller's Arc keeps the new one alive across the service.
         self.backend().activate();
-        if !last.is_null() {
-            // SAFETY: the pointer came from `Arc::into_raw` when that space was
-            // activated here, and is restored exactly once.
-            drop(unsafe { Arc::from_raw(last) });
-        }
-    }
-
-    pub(super) fn flush_active(start: Vaddr, len: usize) {
-        let _guard = disable_preempt();
-        let active = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
-        if !active.is_null() {
-            // SAFETY: the pin keeps the CPU's active space reference live.
-            unsafe {
-                (*active).backend().flush(start, len);
-            }
-        }
-    }
-
-    pub(super) fn root_is_active(root: Paddr) -> bool {
-        let _guard = disable_preempt();
-        let active = core::ptr::with_exposed_provenance::<VmSpace>(ACTIVATED.load());
-        // SAFETY: activation retains a reference while this vCPU is pinned.
-        !active.is_null() && unsafe { (*active).root() == root }
+        ACTIVE_SPACE_OWNER
+            .get_with(guard)
+            .set(Some(Arc::clone(self)));
     }
 
     fn check_active(&self, vaddr: Vaddr, len: usize) -> Result<()> {
-        if current_page_table_paddr() != self.backend().token() || !is_in_user_space(vaddr, len) {
+        if !self.backend().is_active() || !is_in_user_space(vaddr, len) {
             return Err(Error::AccessDenied);
         }
         Ok(())
@@ -384,9 +362,9 @@ impl Drop for VmSpace {
     }
 }
 
-crate::cpu_local_cell! {
-    /// The space active on this vCPU, holding one reference, as the tree's.
-    static ACTIVATED: usize = 0;
+crate::cpu_local! {
+    /// Owns the active space. Readers use the vCPU record for its identity.
+    static ACTIVE_SPACE_OWNER: Cell<Option<Arc<VmSpace>>> = Cell::new(None);
 }
 
 fn check_range(va: &Range<Vaddr>) -> Result<()> {
@@ -809,10 +787,9 @@ pub(crate) mod retire {
     }
 
     /// Whether the caller may sleep here: a virtual CPU's task (or bootstrap)
-    /// context, no guard, no spin lock, interrupts on, not in an upcall.
+    /// context, no guard, no spin lock, virtual interrupts enabled.
     fn safe() -> bool {
         crate::vcpu::is_up()
-            && !crate::vcpu::in_upcall()
             && crate::task::preempt::cpu_local::get_guard_count() == 0
             && !crate::task::preempt::cpu_local::irq_is_off()
             && crate::sync::r2::held() == 0

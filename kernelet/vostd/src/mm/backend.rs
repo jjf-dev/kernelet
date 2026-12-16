@@ -74,10 +74,9 @@ impl Backend {
         self.rec.root_paddr.load(Ordering::Relaxed) as Paddr
     }
 
-    /// What the vCPU record holds when this space is active.
     #[inline]
-    pub(crate) fn token(&self) -> usize {
-        self.id as usize
+    pub(crate) fn is_active(&self) -> bool {
+        crate::arch::mm::is_current_space(self.id)
     }
 
     /// The range lock's words, in the space's shared record.
@@ -114,13 +113,23 @@ impl Backend {
 
     /// `len == usize::MAX`: everything. Never sleeps.
     pub(crate) fn flush(&self, va: Vaddr, len: usize) {
+        Self::flush_space(self.id, va, len);
+    }
+
+    /// Resolve the target inside the service, where a guest IRQ cannot
+    /// replace the active space between selecting it and taking a reference.
+    pub(crate) fn flush_current(va: Vaddr, len: usize) {
+        Self::flush_space(abi::KLET_SPACE_CURRENT, va, len);
+    }
+
+    fn flush_space(space: u64, va: Vaddr, len: usize) {
         let len = if len == usize::MAX {
             u64::MAX
         } else {
             len as u64
         };
         // SAFETY: a TLB flush of this kernelet's space.
-        let r = unsafe { (svc().vm_flush)(self.id, va as u64, len) };
+        let r = unsafe { (svc().vm_flush)(space, va as u64, len) };
         assert!(r == 0, "vm_flush failed with {}", r);
     }
 

@@ -1,15 +1,15 @@
 # Kernelet
 
-[![Test](https://github.com/asterinas/kernelet-prototype/actions/workflows/test_kernelet.yml/badge.svg?branch=main)](https://github.com/asterinas/kernelet-prototype/actions/workflows/test_kernelet.yml)
-[![Benchmark](https://github.com/asterinas/kernelet-prototype/actions/workflows/kernelet-benchmark-trends.yml/badge.svg?branch=main)](https://asterinas.github.io/kernelet-prototype/benchmarks/)
+[![Test](https://github.com/TongmingLAIC/kernelet/actions/workflows/test_kernelet.yml/badge.svg?branch=main)](https://github.com/TongmingLAIC/kernelet/actions/workflows/test_kernelet.yml)
+[![Benchmark](https://github.com/TongmingLAIC/kernelet/actions/workflows/kernelet-benchmark-trends.yml/badge.svg?branch=main)](https://tongminglaic.github.io/kernelet/benchmarks/)
 
 Kernelet runs kernels written in safe Rust inside Linux. A kernel uses the Rust APIs in [vOSTD](/kernelet/vostd/README.md). The [endovisor](/kernelet/endovisor/README.md) loads the kernel image, and a [host program](/kernelet/endovisor/userspace/README.md) creates and runs each sandbox.
 
 The guest kernel adaptations for running Asterinas as a kernelet are in [asterinas/](/kernelet/asterinas/README.md).
 
-[Read the book online](https://asterinas.github.io/kernelet-prototype/) for the design and a walkthrough of the Hello World kernel.
+[Read the book online](https://tongminglaic.github.io/kernelet/) for the design and a walkthrough of the Hello World kernel.
 
-[View the benchmark summary](https://asterinas.github.io/kernelet-prototype/benchmarks/) for all workloads in one CI run, or [explore performance trends](https://asterinas.github.io/kernelet-prototype/benchmarks/trends/) across runs on Kernelet, standalone Asterinas, Linux and gVisor.
+[View the benchmark summary](https://tongminglaic.github.io/kernelet/benchmarks/) for all workloads in one CI run, or [explore performance trends](https://tongminglaic.github.io/kernelet/benchmarks/trends/) across runs on Kernelet, standalone Asterinas, Linux and gVisor.
 
 ## Building and running
 
@@ -25,7 +25,7 @@ At the guest shell prompt, try `ls /` or `cat /proc/version`. Ctrl-C interrupts 
 
 Use `make test` for Asterinas and runkl integration. The [early proof of concept](/kernelet/poc/README.md) has its own teaching kernels, functional suite and measurements.
 Asterinas requires KVM to expose an invariant TSC with synchronized counters across CPUs, including when the build host is itself a VM.
-The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.12 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
+The image includes the Rust toolchain, Cargo dependencies, QEMU, guest build tools, and Linux 6.16 sources. Build artifacts and serial logs appear in the mounted checkout under `kernelet/.build/`.
 
 Tests pull the development image pinned by digest in `kernelet/DOCKER_IMAGE` and run against the mounted checkout. To change the environment, open a dedicated image PR and apply the `release-kernelet-image` label before merging it into `main`. The [release workflow](/.github/workflows/kernelet-image.yml) builds that merged revision and publishes it as `asterinas/kernelet:git-<merge SHA>`. After publication, copy the image reference from the workflow summary into `kernelet/DOCKER_IMAGE` in a follow-up PR. Its tests will pull the new digest. The top-level `DOCKER_IMAGE_VERSION` selects the upstream Asterinas base for the build.
 
@@ -62,7 +62,7 @@ The one- and two-vCPU fixture (`make asterinas-test`) uses a static x86-64 BusyB
 make test     # Run the Asterinas and runkl integration suites
 ```
 
-The first boot downloads Linux 6.12, applies the patches in `linux/patches/`, and builds the guest kernel. Build products and serial logs are in `.build/`.
+The first boot downloads Linux 6.16, applies the patches in `linux/patches/`, and builds the guest kernel. Build products and serial logs are in `.build/`.
 
 Run `make check-format clippy` from this directory to check the Rust and C sources with rustfmt, Clippy, and clang-format 18.
 

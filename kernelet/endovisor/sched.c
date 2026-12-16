@@ -2,14 +2,8 @@
 /*
  * Where the endovisor and Linux's scheduler meet.
  *
- * Three things live here:
- *
- * 1. **The counter the cooperative experiment needs.** A preempt notifier per vCPU
- *    carrier, so that the endovisor can count, exactly rather than by sampling,
- *    every time Linux switches a carrier out *involuntarily* while it was running
- *    kernelet code with a guard held. With the mirror on that count must be zero;
- *    with it off it is not. CONFIG_PREEMPT_NOTIFIERS is selected by the patch's
- *    Kconfig entry, which is the one line the patch grew for this.
+ * 1. A preempt notifier arms the watch timer on the CPU where a carrier
+ *    resumes and accounts for time spent off CPU in guest kernel code.
  *
  * 2. **vcpu_on_spin.** A spin lock that has spun a thousand times may be waiting
  *    for a vCPU Linux has descheduled. yield_to() a sibling vCPU carrier that is
@@ -53,20 +47,8 @@ static inline bool klet_task_on_cpu(struct task_struct *t)
 #endif
 }
 
-/* ------------------------------------------------------------------ */
-/* Counting involuntary switch-outs from a critical section            */
-/* ------------------------------------------------------------------ */
-
-#ifdef CONFIG_PREEMPT_NOTIFIERS
-
-static bool klet_notifiers_up;
-
-/*
- * A carrier arrives on a processor here however it arrived — woken, migrated, or resumed after Linux
- * preempted it *inside* kernelet code, which passes through no way in of the
- * endovisor's at all. This is where the processor's watch timer gets armed, and
- * where the time the host kept the vCPU off a processor is charged.
- */
+// Linux can resume a carrier on any CPU without going through the endovisor.
+// Rearm the timer there and account for time spent off CPU in guest code.
 static void klet_sched_in(struct preempt_notifier *pn, int cpu)
 {
 	struct klet_carrier *c =
@@ -87,7 +69,7 @@ static void klet_sched_in(struct preempt_notifier *pn, int cpu)
 		c->off_cpu_ns = 0;
 	}
 
-	klet_watch_arm(c);
+	klet_watch_arm();
 }
 
 static void klet_sched_out(struct preempt_notifier *pn,
@@ -98,41 +80,6 @@ static void klet_sched_out(struct preempt_notifier *pn,
 
 	(void)next;
 
-	/* Not running kernelet code: a service, user mode, or already dead. */
-	if (READ_ONCE(c->state) != KLET_RUNNING || READ_ONCE(c->depth) != 0)
-		return;
-	/*
-	 * Was Linux's count really the kernelet's at this instant? The guard count
-	 * alone would over-count: the kernelet drops the mirror a couple of
-	 * instructions before it drops its last guard, and a deschedule in that
-	 * window is the host's right, not a failure.
-	 */
-	if (!klet_mirrored(c))
-		return;
-	/*
-	 * Going to sleep rather than being preempted. A carrier that blocks does
-	 * so in a service, so this should not happen at depth 0, but the state is
-	 * what distinguishes voluntary from involuntary and it costs one load.
-	 */
-	if (READ_ONCE(current->__state) != TASK_RUNNING)
-		return;
-
-	atomic_inc(&c->inst->n.bad_preempt);
-}
-
-static void klet_sched_out_common(struct preempt_notifier *pn)
-{
-	struct klet_carrier *c =
-		container_of(pn, struct klet_carrier, pnotifier);
-
-	/*
-	 * Off the processor, the carrier has given it back, so a first strike
-	 * the watch timer took on it is over. Otherwise the two-tick bound would
-	 * be measured across the time it spent descheduled, and across whatever
-	 * critical section it is in when it comes back.
-	 */
-	c->strike1_ns = 0;
-
 	/* Only time spent off a processor *while running kernelet code* is stolen. */
 	if (klet_in_kernelet(c))
 		c->off_cpu_ns = ktime_get_mono_fast_ns();
@@ -140,40 +87,32 @@ static void klet_sched_out_common(struct preempt_notifier *pn)
 		c->off_cpu_ns = 0;
 }
 
-static void klet_sched_out_hook(struct preempt_notifier *pn,
-				struct task_struct *next)
-{
-	klet_sched_out(pn, next);
-	klet_sched_out_common(pn);
-}
-
 static struct preempt_ops klet_preempt_ops = {
 	.sched_in = klet_sched_in,
-	.sched_out = klet_sched_out_hook,
+	.sched_out = klet_sched_out,
 };
 
-int klet_sched_init(void)
+void klet_sched_init(void)
 {
 	preempt_notifier_inc();
-	klet_notifiers_up = true;
-	return 0;
 }
 
 void klet_sched_exit(void)
 {
-	if (klet_notifiers_up) {
-		klet_notifiers_up = false;
-		preempt_notifier_dec();
-	}
+	preempt_notifier_dec();
 }
 
 void klet_sched_attach(struct klet_carrier *c)
 {
-	if (!klet_notifiers_up || c->pnotifier_on)
+	if (c->pnotifier_on)
 		return;
 	preempt_notifier_init(&c->pnotifier, &klet_preempt_ops);
+	// Cover the first CPU here. The notifier covers every later switch-in.
+	preempt_disable();
 	preempt_notifier_register(&c->pnotifier);
 	c->pnotifier_on = true;
+	klet_watch_arm();
+	preempt_enable();
 }
 
 void klet_sched_detach(struct klet_carrier *c)
@@ -183,27 +122,6 @@ void klet_sched_detach(struct klet_carrier *c)
 	c->pnotifier_on = false;
 	preempt_notifier_unregister(&c->pnotifier);
 }
-
-#else /* !CONFIG_PREEMPT_NOTIFIERS */
-
-int klet_sched_init(void)
-{
-	pr_warn("kernelet: no CONFIG_PREEMPT_NOTIFIERS: involuntary preemptions of a critical section cannot be counted\n");
-	return 0;
-}
-void klet_sched_exit(void)
-{
-}
-void klet_sched_attach(struct klet_carrier *c)
-{
-	(void)c;
-}
-void klet_sched_detach(struct klet_carrier *c)
-{
-	(void)c;
-}
-
-#endif /* CONFIG_PREEMPT_NOTIFIERS */
 
 /* ------------------------------------------------------------------ */
 /* vcpu_on_spin                                                       */
@@ -246,13 +164,7 @@ void klet_do_on_spin(struct klet_carrier *c)
 
 		t = o->task;
 		if (t && task_is_running(t) && !klet_task_on_cpu(t)) {
-			/*
-			 * yield_to() may refuse: -ESRCH for a task that is not on a
-			 * runqueue, 0 when the target's class has nothing to offer
-			 * (NEXT_BUDDY is off by default, a throttled hierarchy
-			 * declines). Any of those is fine; fall through to the plain
-			 * yield below.
-			 */
+			// Linux may decline the hint, for example for a throttled group.
 			int r = yield_to(t, false);
 
 			if (r > 0) {
@@ -265,13 +177,6 @@ void klet_do_on_spin(struct klet_carrier *c)
 		}
 		klet_carrier_put(o);
 	}
-
-	/*
-	 * Nothing to hand the processor to. Give it back anyway rather than spin
-	 * the sandbox's share away: the holder may be on another processor
-	 * entirely, in which case this costs one reschedule and nothing else.
-	 */
-	cond_resched();
 }
 
 /* ------------------------------------------------------------------ */
@@ -286,7 +191,7 @@ void klet_do_on_spin(struct klet_carrier *c)
  * itself. It makes the processor's watch timer fire at once instead, and the
  * timer's callback, which is given the registers, delivers the KICK the caller
  * has already raised: into the upcall stub if the kernelet can take it, and
- * otherwise at its next guard drop or unmask, as for any pending interrupt.
+ * otherwise when it unmasks interrupts, as for any pending interrupt.
  */
 static void klet_kick_ipi(void *arg)
 {
@@ -318,7 +223,7 @@ void klet_kick_remote(struct klet_carrier *c)
 	 * it finds the caller, not the target, in `current` and does nothing;
 	 * if it has moved off it, the target may go one tick without a kick, as
 	 * when it moves itself. The KICK bit is set already, and the next watch
-	 * tick or guard drop delivers it.
+	 * tick or IRQ unmask delivers it.
 	 */
 	cpu = task_cpu(t);
 	if (cpu == raw_smp_processor_id())

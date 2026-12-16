@@ -46,7 +46,7 @@ s64 klet_do_vm_create(struct klet_carrier *c)
 {
 	sp = a free slot in inst->spaces[];                       /* pool sized for the sandbox task limit */
 	sp->mm = kernelet_mm_alloc(inst->owner);                  /* an empty address space; owner: the holder's main thread */
-	sp->file = anon_inode_create_getfile("[kernelet-space]", &klet_space_fops, sp, O_RDWR, NULL);
+	sp->file = klet_space_file(sp);
 	klet_space_make_area(sp);
 	WRITE_ONCE(sp->rec->root_paddr, __pa(sp->mm->pgd));       /* so that vOSTD can read the table */
 	sp->live = true;
@@ -79,7 +79,7 @@ Four choices in this code each close a hole.
 
 **The owner.** Each space's owner is the holder's main thread, never the carrier that created it. Linux records in each address space an *owner* task, through which the memory controller finds the control group to charge faults and reclaim to. The function Linux uses to make an address space would store the *creating* task there, without a reference, and that task is a carrier that may die while the space lives on; every later fault would then read a freed task. So the patch's `kernelet_mm_alloc()` takes the owner as an argument, and the endovisor passes the main thread of the holder, the process that created the sandbox, which the endovisor pins with a task reference from the sandbox's creation to its exit, after it is cleared from every space.
 
-**The file's inode.** Each space gets an inode of its own. The plain anonymous-inode helper hands every caller one shared inode, and Linux keeps, per inode, the list of areas that map it, so every space's area would sit in one list, and an operation on one space's file could reach the others'.
+**The file's inode.** Each space gets an inode of its own. Tenant program text requires executable mappings, which Linux 6.16 prohibits on its anonymous-inode filesystem. The endovisor uses a private mount and still asks Linux to apply its security hooks to each inode. The plain anonymous-inode helper hands every caller one shared inode, and Linux keeps, per inode, the list of areas that map it, so every space's area would sit in one list, and an operation on one space's file could reach the others'.
 
 **The area's flags.** Two of the area's flags are there for the host's sake. `VM_SHARED`, which the `MAP_SHARED` in the `vm_mmap` call sets, is required for the host's sake: inserting a raw frame number into a private, copy-on-write area is a `BUG_ON` in Linux, an assertion whose failure (an *oops*) kills the calling task with the address-space lock held, and halts the machine if the host is configured to panic on an oops, rather than returning an error. `VM_DONTCOPY` keeps a `fork` of a carrier while it is in a tenant's space, which never happens but could, from copying entries that belong to the kernelet.
 
@@ -87,7 +87,7 @@ Four choices in this code each close a hole.
 
 ## The address-space switch
 
-A carrier must run in the address space of the process whose thread it carries, and `kernelet_switch_mm()`, the first of the patch's two helpers, is how it changes space. A carrier is born with an empty address space of its own; to run a tenant thread it must run in *that process's* space. Two of the lines above call the helper, and both hooks call it, through `klet_space_adopt` below, before they apply the registers on a trip to user mode in which the virtual CPU has activated a different process than the carrier is in (chapter 11).
+A carrier must run in the address space of the process whose thread it carries, and `kernelet_switch_mm()`, the first of the patch's two helpers, is how it changes space. A carrier is born with an empty address space of its own; to run a tenant thread it must run in *that process's* space. Two of the lines above call the helper, and both hooks call it, through `klet_space_adopt` below, before they apply the registers on a trip to user mode in which the virtual CPU has [activated a different address space](tasks-and-virtual-cpus.md#one-carrier-many-threads) from the one the carrier is using.
 
 <div class="background">
 
@@ -225,9 +225,11 @@ The rewrite is one store, so a lockless reader on another virtual CPU never sees
 
 **`vm_flush(space, va, len)`** is [`flush_tlb_mm_range()`](https://elixir.bootlin.com/linux/v6.12/source/arch/x86/mm/tlb.c#L995) over the range, or over the whole space, on every processor where the address space is loaded, which `switch_mm_irqs_off()` keeps track of. It is not exported in a stock kernel, which is why the patch exports it. It never sleeps, and so may be called while the kernel proper still holds a cursor.
 
+A cursor names its own space, even if another space is active. `TlbFlushOp::perform_on_current()` passes `KLET_SPACE_CURRENT` instead. A virtual interrupt can switch spaces under a guest preemption guard, so an id read in guest code could be stale by the time the service starts. The endovisor reads the calling vCPU's selection and takes a reference inside the service, where a guest interrupt cannot intervene. If no space is active, the call succeeds without flushing.
+
 Two more services complete the set.
 
-**`vm_activate(space)`** only records the space in the virtual CPU's record, where the hooks of chapter 10 find it, and never sleeps, because a full kernel proper, such as Asterinas's, calls `activate` from the handler it runs right after a task switch, with interrupts off, and vOSTD must allow for that.
+**`vm_activate(space)`** only records the space in the virtual CPU's record, where the [hooks](into-user-mode-and-back.md#putting-the-registers-where-linux-will-find-them) find it, and never sleeps, because a full kernel proper, such as Asterinas's, calls `activate` from the handler it runs right after a task switch, with interrupts off, and vOSTD must allow for that.
 
 **`vm_destroy(space)`** clears the whole area, waits for calls in flight, and drops the endovisor's reference on the address space.
 
@@ -255,7 +257,7 @@ static vm_fault_t klet_space_report(struct vm_fault *vmf, bool mkwrite)
 }
 ```
 
-The handler cannot run the kernel proper where it stands, inside Linux's fault path with Linux's lock held. So it records the fault, flags the carrier, and tells Linux the fault is handled. Linux heads back to user mode to retry the instruction, passes through the exit loop, and the resume hook of chapter 10 enters the kernelet with `user_run` returning an exception. The kernel proper's own fault handler runs as a normal task, free to sleep, maps the page with its ordinary cursor, which is a `vm_map`, and calls `execute` again. The retried instruction finds the entry where the processor looks and does not fault a second time.
+The handler cannot run the kernel proper where it stands, inside Linux's fault path with Linux's lock held. So it records the fault, flags the carrier, and tells Linux the fault is handled. Linux heads back to user mode to retry the instruction, passes through the exit loop, and the [resume hook](into-user-mode-and-back.md#coming-back-by-an-exception) enters the kernelet with `user_run` returning an exception. The kernel proper's own fault handler runs as a normal task, free to sleep, maps the page with its ordinary cursor, which is a `vm_map`, and calls `execute` again. The retried instruction finds the entry where the processor looks and does not fault a second time.
 
 ```mermaid
 sequenceDiagram
@@ -276,7 +278,7 @@ sequenceDiagram
     L->>U: retry, no fault
 ```
 
-One case never reaches the handler. An instruction fetch from a *present* entry marked no-execute raises `SIGSEGV` inside Linux directly (short of protection keys, which the design never sets, a present x86-64 entry cannot forbid a read), and the resume hook turns that signal into an exception as it does for any other (chapter 10).
+One case never reaches the handler. An instruction fetch from a *present* entry marked no-execute raises `SIGSEGV` inside Linux directly (short of protection keys, which the design never sets, a present x86-64 entry cannot forbid a read), and the resume hook [turns that signal into an exception](into-user-mode-and-back.md#coming-back-by-an-exception) as it does for any other.
 
 A fault from Linux's own kernel-mode access to tenant memory is failed, never reported, because no return to user mode would deliver it. Linux itself sometimes reads a task's user memory from kernel mode, for instance on a 32-bit system-call entry. A handler that reported such a fault and waited for the return to user mode would wait forever, since the access is not in user mode; failing it cleanly lets Linux's own error handling turn it into `-EFAULT`, which that code is written to expect.
 

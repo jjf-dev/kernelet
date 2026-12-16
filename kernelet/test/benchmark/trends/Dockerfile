@@ -13,9 +13,3 @@ RUN curl -fsSL --retry 4 https://storage.googleapis.com/gvisor/releases/release/
 # in their shared image before any workload starts measuring.
 RUN --mount=type=bind,target=/src \
     nix-build /src/test/initramfs/nix --tarball-ttl 2592000 --no-out-link -A benchmark.package
-
-# Use the published plain Linux comparator and validate the Kernelet host configuration.
-ADD --checksum=sha256:a0013b5fdc7aeb0a670e1662cf417b698c03362faf8e7f9280801f3ee3bf3ea6 \
-    https://raw.githubusercontent.com/asterinas/kernelet-prototype/df05073a78e44b61d3b5e0e0e4140a4dfb14a4e7/6.12/vmlinuz /opt/linux_binary_cache/vmlinuz
-ADD --checksum=sha256:7b9335cd32da37be9bf09f5d1148f057ff0e4474453d083b9ddc118ef994bfb2 \
-    https://raw.githubusercontent.com/asterinas/kernelet-prototype/df05073a78e44b61d3b5e0e0e4140a4dfb14a4e7/6.12/kernelet.config /opt/linux_binary_cache/kernelet.config

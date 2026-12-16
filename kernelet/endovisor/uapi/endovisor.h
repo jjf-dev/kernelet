@@ -370,7 +370,7 @@ enum klet_end {
 #define KLET_KILLED_FAULT 0x80000002u // a fault in kernelet code
 #define KLET_KILLED_STACK 0x80000003u // a kernelet stack nearly exhausted
 #define KLET_KILLED_HOST_COUNT \
-	0x80000004u // Linux's preemption count found wrong
+	0x80000004u // reserved for compatibility, never reported
 struct klet_exit {
 	__u32 how; // `enum klet_end`
 	__s32 code;

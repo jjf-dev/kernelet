@@ -21,6 +21,7 @@
 #  - VIRTIOFS_SCRATCH_TAG: mount tag for the scratch virtio-fs device;
 #  - INITRAMFS: "on" or "off"; when "off", attach `rootfs.img` as an extra block device.
 #  - CONSOLE: "hvc0" to enable virtio console;
+#  - BENCHMARK_QEMU_CPU: optional x86-64 CPU model and features for comparisons;
 #  - SMP: number of CPUs;
 #  - MEM: amount of memory, e.g. "8G";
 #  - VNC_PORT: VNC display number, default is "42" (TCP port 5942),
@@ -223,7 +224,7 @@ if [ "$1" = "tdx" ]; then
 fi
 
 COMMON_QEMU_ARGS="\
-    -cpu Icelake-Server,+x2apic,+vmx \
+    -cpu ${BENCHMARK_QEMU_CPU:-Icelake-Server,+x2apic,+vmx} \
     -smp ${SMP:-1} \
     -m ${MEM:-8G} \
     --no-reboot \

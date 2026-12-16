@@ -21,9 +21,11 @@ This kernel uses the same API as the 100-line kernel to exercise three mechanism
    so that the only way the host gets that processor back is to evict the
    kernelet when the runtime kills the sandbox.
 
-The book uses it in chapter 7 (seccomp before the syscall hook), chapter 10
-(exceptions), chapter 14 (stopping a kernelet: kill and eviction) and chapter
-15 (faults on tenant memory).
+The book uses this kernel to explain
+[seccomp before the syscall hook](../../../book/src/design/carrier-hooks.md#the-patch-hunk-by-hunk),
+[exceptions](../../../book/src/design/into-user-mode-and-back.md#coming-back-by-an-exception),
+[stopping a kernelet](../../../book/src/design/stopping-a-kernelet.md)
+and [faults on tenant memory](../../../book/src/design/tenant-memory-on-linux-page-tables.md#faults).
 
 ## How it is built and run
 

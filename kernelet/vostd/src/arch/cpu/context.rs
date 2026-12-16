@@ -283,6 +283,9 @@ impl UserContextApiInternal for UserContext {
         self.user_context.general.rflags |= RFLAGS_IF;
 
         loop {
+            // A tick or kick may have arrived in a syscall or in user mode.
+            crate::task::scheduler::might_preempt();
+
             let guard = crate::irq::disable_local();
             hooks.pre_user_run(&guard);
             let fs = USER_FS.load_with(&guard);
