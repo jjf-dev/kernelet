@@ -87,20 +87,7 @@ Layout 5 updates the preemption count directly through GS.
 Its two 32-bit fields share an eight-byte slot, saved and restored as one word at each switch.
 Layout 3 keeps both fields in the carrier, so the guest and host always use the same copy.
 
-### Why does the two-slot build take longer to mask virtual interrupts?
-
-The compiler inlined both IRQ guard operations in layout 3 and emitted two calls per iteration in layouts 2 and 5.
-A separate comparison used ordinary `#[inline]` hints on guard acquisition, construction and release.
-Disassembly confirmed that all three loops then included both operations. Interrupt handlers were unchanged.
-
-| Layout | Default build (ns/pair) | Both guard operations inlined (ns/pair) |
-|---|---:|---:|
-| 2. Linux task | 2.248 | 1.634 |
-| **3. One GS pointer** | 1.096 | 1.103 |
-| 5. Two GS slots | 2.054 | 1.053 |
-
-With matching inlining, the difference between layouts 3 and 5 shrinks to 0.050 ns and reverses direction.
-Even with direct access to the virtual interrupt mask, layout 5 still needs the record to log where masking began and check for pending events on release.
+The apparent IRQ penalty in layout 5 largely disappears [when both layouts inline the guard operations](#why-does-the-two-slot-build-take-longer-to-mask-virtual-interrupts), leaving a difference of just 0.050 ns per pair between layouts 3 and 5.
 
 ### How close is a guard pair to Linux?
 
@@ -248,6 +235,21 @@ Both loops isolate address lookup and the value read, excluding generic copy pro
 | **3. One GS pointer** | **0.226** | **2.047** |
 | 4. GS window | 0.226 | 1.145 |
 | 5. Two GS slots | 0.226 | 2.052 |
+
+### Why does the two-slot build take longer to mask virtual interrupts?
+
+The compiler inlined both IRQ guard operations in layout 3 and emitted two calls per iteration in layouts 2 and 5.
+A separate comparison used ordinary `#[inline]` hints on guard acquisition, construction and release.
+Disassembly confirmed that all three loops then included both operations. Interrupt handlers were unchanged.
+
+| Layout | Default build (ns/pair) | Both guard operations inlined (ns/pair) |
+|---|---:|---:|
+| 2. Linux task | 2.248 | 1.634 |
+| **3. One GS pointer** | 1.096 | 1.103 |
+| 5. Two GS slots | 2.054 | 1.053 |
+
+With matching inlining, the difference between layouts 3 and 5 shrinks to 0.050 ns and reverses direction.
+Even with direct access to the virtual interrupt mask, layout 5 still needs the record to log where masking began and check for pending events on release.
 
 ### Many carriers sharing one Linux CPU
 
