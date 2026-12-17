@@ -42,10 +42,40 @@ and can redirect the carrier to a yield stub.
 Linux already knows about the request on interrupt return.
 Acting there removes the need to poll for it or depend on guest cooperation.
 
+### The same scheduling check at two return boundaries
+
+Imagine a physical timer interrupting a busy loop in a user program or in the guest kernel.
+With time slice extensions disabled, Linux checks `need_resched` on both return paths
+before the loop can execute another instruction.
+
+```mermaid
+flowchart TB
+    subgraph guest["Kernelet carrier (proposed)"]
+        direction TB
+        G["Guest kernel code"] -->|Physical interrupt| GI["Linux handles the interrupt"]
+        GI --> GC{"Reschedule<br/>pending?"}
+        GC -->|Yes| GS["Linux schedules"]
+        GS -->|Carrier runs again| GC
+        GC -->|No| GR["Resume in kernel mode"]
+    end
+    subgraph user["Linux user thread"]
+        direction TB
+        U["User code"] -->|Physical interrupt| UI["Linux handles the interrupt"]
+        UI --> UC{"Reschedule<br/>pending?"}
+        UC -->|Yes| US["Linux schedules"]
+        US -->|Thread runs again| UC
+        UC -->|No| UR["Resume in user mode"]
+    end
+```
+
+The two paths share a scheduling rule even though the guest kernel resumes in kernel mode.
+In both cases Linux chooses the next **host thread**.
+If Linux switches out the carrier, the whole vCPU pauses, including any guest task holding a lock.
+When Linux selects the carrier again, it rechecks pending work before resuming that vCPU.
+This requires no guest task switch.
+
 ### What the host must do before resuming the guest
 
-Treat a return to guest kernel code like a return to user space **for scheduling**.
-The CPU stays in kernel mode.
 The endovisor checks that the current task owns the carrier, the interrupted instruction belongs to the guest image,
 and no Linux service or nested interrupt frame intervenes.
 The saved frame must have physical interrupts enabled and Linux must be able to schedule safely.
@@ -67,7 +97,6 @@ Under the [threat model](../../introduction/threat-model.md), the kernel proper 
 It can prevent trusted vOSTD from reaching an unlock, but it cannot mask physical interrupts.
 A remote request that requires prompt action must interrupt the running CPU.
 The design keeps the guest's virtual clock and interrupt sources independent of host scheduling.
-Linux can suspend and resume the carrier without switching the guest task.
 
 ## 2. A short extension when Linux would schedule
 
