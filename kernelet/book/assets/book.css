@@ -13,3 +13,7 @@
 .content .background { border-left: 4px solid #d99; padding: 0.4em 1em; margin: 1.2em 0; background: var(--quote-bg); }
 .content .background p:first-child { margin-top: 0; }
 .content .background p:last-child { margin-bottom: 0; }
+
+/* Leave room for the lookup paths alongside the four timing columns. */
+.content .vcpu-layouts :is(th, td) { padding: 0.15em 0.4em; }
+.content .vcpu-layouts th:first-child { width: 35%; }

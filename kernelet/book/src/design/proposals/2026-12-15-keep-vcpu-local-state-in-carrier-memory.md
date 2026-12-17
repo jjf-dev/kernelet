@@ -33,17 +33,19 @@ When B takes over, the host changes the pointer to B’s record. Both carriers�
 
 ## Alternatives and tradeoffs
 
-Each read depends on the previous result.
-Each guard pair disables and restores guest preemption or virtual interrupts (IRQ). Both IRQ operations are inlined.
-Handoffs rotate 64 carriers on one CPU with no extra page reads. Values are medians on Linux 6.16.
+We timed dependent reads, guest preemption and virtual IRQ disable/restore pairs, and handoffs among 64 carriers on one CPU with no extra page reads. Both IRQ operations are inlined.
 
-| Layout | Extra work at handoff | Ordinary cell read (ns) | Preemption pair (ns) | IRQ pair (ns) | Handoff (ns) |
+<div class="vcpu-layouts">
+
+| Layout and lookup | Extra work at handoff | Ordinary cell read (ns) | Preemption pair (ns) | IRQ pair (ns) | Handoff (ns) |
 |---|---|---:|---:|---:|---:|
-| 1. Array | None | 4.106 | 1.282 | 10.243 | 309 |
-| 2. Linux task | None | 2.991 | 1.046 | 1.624 | 311 |
-| **3. One GS pointer** | **Update one pointer** | **2.047** | **0.523** | **1.003** | **308** |
-| 4. GS window | Remap pages and flush translations | 1.145 | 0.453 | 1.117 | 2,276 |
-| 5. Two GS slots | Update the pointer and swap two fields | 2.052 | 0.453 | 1.046 | 318 |
+| **1. Array.** Index each variable’s array by vCPU ID. | None | 4.106 | 1.282 | 10.243 | 309 |
+| **2. Linux task.** Find carrier data via the current task. | None | 2.991 | 1.046 | 1.624 | 311 |
+| **3. One GS pointer.** Read the vCPU record pointer via GS, then add the cell offset. | **Update one pointer** | **2.047** | **0.523** | **1.003** | **308** |
+| **4. GS window.** Read carrier pages mapped at a fixed GS offset. | Remap pages and flush translations | 1.145 | 0.453 | 1.117 | 2,276 |
+| **5. Two GS slots.** Keep layout 3’s pointer. Add a slot for the preemption count and IRQ mask. | Update pointer and swap both fields | 2.052 | 0.453 | 1.046 | 318 |
+
+</div>
 
 <div class="recap">
 
