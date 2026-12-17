@@ -8,22 +8,34 @@
 
 **For scheduling, treat the guest kernel like a user program even though it runs in kernel mode.**
 
+What stops a malicious guest from disabling interrupts, disabling preemption and looping forever?
+Our [threat model](../../introduction/threat-model.md#who-has-to-be-trusted) allows the untrusted **kernel proper**
+to do all three in safe Rust. The key is what the first two operations mean.
+The trusted guest runtime, **vOSTD**, defines which controls the kernel proper can use.
+
+- Masking interrupts tells vOSTD to defer **virtual interrupts** on the current virtual CPU (vCPU).
+  The kernel proper cannot directly enable or disable the CPU's hardware interrupts.
+  A physical timer interrupt still reaches Linux.
+- Taking a preemption guard prevents the **guest scheduler** from switching tasks on this vCPU.
+  vOSTD updates a guest counter. The kernel proper cannot change Linux's `preempt_count`.
+
+For a user program, CPU privilege checks enforce this boundary.
+For the kernel proper, safe Rust and vOSTD enforce it.
+**Both can refuse to yield. Neither can turn off host preemption.**
+
 ### Without kernel preemption, Linux cannot reclaim the CPU from a malicious guest kernel
 
-Our [threat model](../../introduction/threat-model.md) allows a guest kernel to run an infinite loop.
-Suppose a thread from another sandbox wakes up on the same CPU.
-Can Linux run that thread even if the guest never yields?
+So why can the loop still keep the CPU?
+Suppose a thread from another sandbox is ready to run.
+Compare what happens when a physical timer interrupt catches the very same loop in two places.
 
-Consider the same loop in a user program.
-A physical timer interrupt gives Linux control.
-Linux sets `need_resched` when another thread should run.
+**In a user program**, Linux sets `need_resched` when another thread should run.
 Before returning to user space, Linux checks that flag and can switch threads.
 The program never has to make a system call.
 
-Now move the loop into the guest kernel.
-Linux runs each guest virtual CPU (vCPU) on a host thread called a **carrier**.
+**In the guest kernel**, the loop runs on a Linux thread called a **carrier**. Each vCPU has one.
 The timer still interrupts the carrier, and Linux can still set `need_resched`.
-But the interrupted instruction is in kernel mode, so Linux takes its ordinary kernel return path.
+But the saved instruction is in kernel mode, so Linux takes its ordinary kernel return path.
 
 <div class="background">
 
@@ -155,7 +167,7 @@ give it the same chance to finish as an eligible user thread.**
 Linux decides whether to grant extra time and enforces the same deadline.
 
 How does the host know that the guest is in a critical section?
-The trusted guest runtime, vOSTD, already takes a preemption guard before trying an ordinary spin lock
+Recall the guest preemption guard from part 1. vOSTD takes it before trying an ordinary spin lock
 and drops it after unlocking. The host treats that guard or an active virtual interrupt dispatch
 as the guest's request. Neither requires a host call on entry.
 
