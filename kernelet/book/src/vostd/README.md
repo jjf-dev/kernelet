@@ -2,7 +2,7 @@
 
 vOSTD exposes an OSTD-shaped Rust API to kernelet kernel code, using endovisor host services to provide its execution environment.
 
-See [vCPU-local state](vcpu-local-state.md) for how static cells, preemption guards and virtual interrupt guards follow a vCPU across host CPU migrations.
+- [vCPU-local state](vcpu-local-state.md) explains how static cells, preemption guards and virtual interrupt guards follow a vCPU as it moves between host CPUs.
 
 ## Panic handling
 
