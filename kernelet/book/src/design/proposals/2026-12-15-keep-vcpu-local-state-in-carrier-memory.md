@@ -44,24 +44,6 @@ A second slot saves 0.07 ns per preemption guard pair without speeding up ordina
 
 ## Validation and evidence
 
-### Many carriers sharing one Linux CPU
-
-Each carrier ran a separate one-vCPU sandbox and yielded to the next carrier.
-Each column specifies how many carriers took turns and how many pages each touched before yielding.
-The values are **nanoseconds per handoff**, including the reads, service call, Linux scheduling and endovisor callbacks.
-
-| Layout | 2 carriers, 0 pages | 64 carriers, 0 pages | 64 carriers, 16 pages | 64 carriers, 64 pages |
-|---|---:|---:|---:|---:|
-| 1. Array | 237 | 309 | 359 | 714 |
-| 2. Linux task | 240 | 311 | 366 | 750 |
-| **3. One GS pointer** | **238** | **308** | **358** | **728** |
-| 4. GS window | 2,472 | 2,276 | 2,441 | 2,863 |
-| 5. Two GS slots | 237 | 318 | 372 | 754 |
-
-With 64 carriers and no extra reads, the ranges across five boots were 306–311 ns for the array, 304–319 ns for one pointer and 305–322 ns for two slots.
-These ranges overlap. The medians alone cannot establish a 10 ns cost for the second slot.
-The window was the most expensive layout at every working set size.
-
 ### Dependent reads
 
 The arrows show which pointers the guest follows.
@@ -262,6 +244,24 @@ The saving depends on template size and alignment.
 - **Handoffs.** Equal-priority Linux FIFO carriers shared one CPU while the controller ran on the other.
   After 1,000 warm-up turns, each carrier read one byte per selected page and yielded 10,000 times on its Linux stack.
   Dividing elapsed time by total yields gives the handoff cost. Linux recorded 640,000–640,002 switches per 640,000 yields.
+
+### Many carriers sharing one Linux CPU
+
+Each carrier ran a separate one-vCPU sandbox and yielded to the next carrier.
+Each column specifies how many carriers took turns and how many pages each touched before yielding.
+The values are **nanoseconds per handoff**, including the reads, service call, Linux scheduling and endovisor callbacks.
+
+| Layout | 2 carriers, 0 pages | 64 carriers, 0 pages | 64 carriers, 16 pages | 64 carriers, 64 pages |
+|---|---:|---:|---:|---:|
+| 1. Array | 237 | 309 | 359 | 714 |
+| 2. Linux task | 240 | 311 | 366 | 750 |
+| **3. One GS pointer** | **238** | **308** | **358** | **728** |
+| 4. GS window | 2,472 | 2,276 | 2,441 | 2,863 |
+| 5. Two GS slots | 237 | 318 | 372 | 754 |
+
+With 64 carriers and no extra reads, the ranges across five boots were 306–311 ns for the array, 304–319 ns for one pointer and 305–322 ns for two slots.
+These ranges overlap. The medians alone cannot establish a 10 ns cost for the second slot.
+The window was the most expensive layout at every working set size.
 
 ## Open questions
 
