@@ -1,32 +1,26 @@
-# 2026-12-15 Keep vCPU-local state in carrier memory
+# vCPU-local state
 
-- Status: Under review
-- Author(s): Jianfeng Jiang
-- Discussion: [Alternatives and tradeoffs](#alternatives-and-tradeoffs)
-- Affected chapters: [Tasks and virtual CPUs](../tasks-and-virtual-cpus.md), [Virtual interrupts](../virtual-interrupts.md), [Sharing a processor politely](../sharing-a-processor-politely.md), [The kernelet ABI](../the-kernelet-abi.md), [Endovisor interfaces](../../endovisor/README.md), [vOSTD API](../../vostd/README.md)
-- Implementation or experiments: [Five vCPU-local layouts on Linux 6.16](#validation-and-evidence)
+**The vCPU-local design uses one GS pointer per host CPU (layout 3).**
+The vCPU record and static copyable cells stay in the carrier’s allocation.
+When Linux switches carriers, the endovisor changes which record the pointer selects.
 
-## Summary
-
-**Keep each vCPU’s data in its carrier. When Linux switches carriers, change one pointer.**
-
-A carrier is the Linux thread that runs a guest vCPU.
-Suppose carriers A and B take turns on one host CPU.
+A [carrier](carriers.md) is the Linux thread that runs a guest vCPU.
+Suppose carriers A and B from different sandboxes take turns on one host CPU.
 Each guest calls its processor vCPU 0.
 How can the same instruction in each guest find its own current task?
 
 On x86-64, Linux uses the GS base to address data local to each host CPU.
-Give each CPU one eight-byte slot there. While A runs, it points to A’s vCPU record.
+While A runs, an eight-byte slot in that area points to A’s vCPU record.
 When B takes over, the host changes the pointer to B’s record. Both carriers’ variables stay in place.
 
-### Where A's variables live
+## Where A's variables live
 
-![Linux current_task leads through task_struct.carrier_hooks to the carrier's hooks. The GS pointer addresses the embedded vrec. The carrier's static cells start 128 bytes after vrec in the same allocation.](2026-12-15-keep-vcpu-local-state-in-carrier-memory.png)
+![Linux current_task leads through task_struct.carrier_hooks to the carrier's hooks. The GS pointer addresses the embedded vrec. The carrier's static cells start 128 bytes after vrec in the same allocation.](vcpu-local-state.png)
 
 - **Follow the blue arrows (1 and 2).** Linux’s `current_task` points to a `task_struct`. Its `carrier_hooks` pointer leads to carrier A.
   Layout 1 reads A’s vCPU ID to index a separate array for each variable.
-  Layout 2 puts the variables inside A, just after its [vCPU record](../tasks-and-virtual-cpus.md#the-virtual-cpu-record) (`vrec`).
-- **Follow the green arrow (3).** The slot at `GS.base + D` points straight to `A.vrec`.
+  Layout 2 puts the variables inside A, just after its [vCPU record](tasks-and-virtual-cpus.md#the-virtual-cpu-record) (`vrec`).
+- **Follow the green arrow (layout 3).** The slot at `GS.base + D` points straight to `A.vrec`.
   The guest finds `CURRENT_TASK_PTR` at a fixed offset from that address.
 - **Address data directly through GS (4 and 5).** Imagine replacing the green slot with a window onto A’s pages (4).
   Alternatively, keep the pointer and add a second slot for just `preempt_info` and `irq_off` (5). Ordinary variables still follow the green arrow.
@@ -49,7 +43,7 @@ We timed dependent reads, guest preemption and virtual IRQ disable/restore pairs
 
 <div class="recap">
 
-**One pointer halves read time** versus the mainline array at nearly the same handoff cost.
+**Layout 3 halves dependent read time** compared with the array at nearly the same handoff cost.
 The window saves another 0.90 ns per read but adds 1.97 µs per handoff.
 A second slot saves 0.07 ns per preemption guard pair without speeding up ordinary reads.
 
@@ -90,7 +84,7 @@ Values are **nanoseconds per iteration**.
 The [summary table](#alternatives-and-tradeoffs) measures [read latency](#dependent-reads) by making each read wait for the previous result to supply its address.
 Here the CPU can overlap independent reads, so the figures measure throughput and several layouts reach the empty loop’s 0.226 ns per iteration.
 
-In the mainline array layout, vOSTD masks virtual interrupts even for a single integer copy.
+In the array layout, vOSTD masks virtual interrupts even for a single integer copy.
 Its IRQ guard also performs two locked updates to a separate nesting counter.
 This accounts for part of the difference between the array and the other layouts.
 
@@ -115,11 +109,14 @@ All times are in nanoseconds per pair.
 The IRQ numbers give a sense of scale.
 The guest guard masks virtual interrupts on one vCPU, while Linux’s `local_irq_save()` and `local_irq_restore()` control hardware interrupt delivery under KVM.
 
-## Proposed change
+## How the single GS pointer works
 
 ### How does the guest read a cell?
 
-For a variable 24 bytes into the static data, the guest performs two loads once it has the slot displacement `D`.
+The guest reads the slot displacement `D` from the boot arguments.
+The slot holds the base address of the running carrier’s vCPU-local memory.
+The record occupies the first 128 bytes, followed immediately by the carrier’s copy of the static cells.
+For a variable 24 bytes into that copy, the guest performs two loads.
 
 ```text
 base  = load_pointer(GS.base + D)
@@ -130,7 +127,7 @@ value = load_u32(base + 128 + 24)
 
 Whenever guest code can run, the local slot must point to its carrier’s record.
 The endovisor installs the pointer on first attachment and clears it on detach.
-Linux [preemption notifiers](../virtual-interrupts.md#the-watch-timer) clear the slot on switch-out and set it on switch-in before rearming the watch timer.
+Linux [preemption notifiers](virtual-interrupts.md#the-watch-timer) clear the slot on switch-out and set it on switch-in before rearming the watch timer.
 Host preemption stays disabled during these updates.
 
 | Event | Slot on CPU 0 | Slot on CPU 1 |
@@ -145,15 +142,15 @@ Host preemption stays disabled during these updates.
 If Linux moves A to another CPU after the first load, the saved pointer still identifies A’s allocation.
 Only the pointer value can travel with A. The address of the GS slot belongs to the original host CPU.
 
-A [virtual interrupt handler](../virtual-interrupts.md#the-upcall) can change A’s variable and request rescheduling.
+A [virtual interrupt handler](virtual-interrupts.md#the-upcall) can change A’s variable and request rescheduling.
 It returns to the interrupted guest kernel code on A.
-Guest tasks can change vCPUs only at [explicit scheduling points](../virtual-interrupts.md#guest-scheduling-points).
+Guest tasks can change vCPUs only at [explicit scheduling points](virtual-interrupts.md#guest-scheduling-points).
 The two loads contain no such point. vOSTD must discard the address before any call that can switch guest tasks.
 
 The address stays valid, but the handler can access the same value.
 Only native integer accesses that vOSTD can issue in a single instruction qualify for the unguarded path. Other copies need protection even if they fit in eight bytes.
 
-| Operation | Required protection in the proposed design |
+| Operation | Required protection |
 |---|---|
 | Load or store a naturally aligned 1-, 2-, 4- or 8-byte integer | Emit one x86-64 memory instruction for the value after loading the base. No guard or interrupt masking is needed for this sequence. |
 | Update a value that a handler can also modify | Use one local read-modify-write instruction, or mask virtual interrupts for the entire update. Separate loads and stores could lose the handler's change. |
@@ -171,13 +168,15 @@ Remote senders update `pending` on a separate cache line.
 | `preempt_info` | 0 if the guest has requested rescheduling | Number of live guest preemption guards |
 | `irq_off` | 1 while delivery is explicitly masked | Number of live guest IRQ guards |
 
-A local read-modify-write instruction updates the preemption count while preserving an interrupt handler’s rescheduling request as long as the count stays in range.
+The preemption count must fit in 31 bits.
+A carry into bit 31 would corrupt the rescheduling flag.
+Within that range, a single local read-modify-write instruction preserves an interrupt handler’s request when the count changes.
 Releasing a guard decrements the count. A later `might_preempt()` can act on the request.
 
 The IRQ guard counts live guards so dropping them out of order cannot enable delivery too early.
 The explicit bit keeps delivery masked during startup and interrupt handling, even when the count returns to zero.
 On release of the last guard with no explicit mask, vOSTD switches from count 1 to the explicit bit in one step.
-It [drains pending events](../virtual-interrupts.md#delivery-when-interrupts-are-unmasked) before clearing that bit, preserving any guard a handler acquired.
+It [drains pending events](virtual-interrupts.md#delivery-when-interrupts-are-unmasked) before clearing that bit, preserving any guard a handler acquired.
 
 ### Correctness across switches
 
@@ -186,15 +185,18 @@ The handler updated the cell and requested rescheduling.
 Across 25 migrations each for layouts 3 and 5, the task saw the update at the saved address and the request survived guard release.
 Tests also covered out-of-order release, nesting under the explicit mask and pending tick delivery with guest preemption disabled.
 
-## Implementation and integration
+## Image layout and static cells
 
-- **Endovisor interfaces.** ABI 11 passes the GS displacement in `BootArgs.gs_vrec`.
-  The endovisor validates the image’s static data template and copies it once per carrier after relocation.
-  C and Rust check the record layout. Registration must reject an ABI 10 image with `EPROTO` and invalid template bounds with `ENOEXEC`.
-- **vOSTD API.** Static `cpu_local_cell!` declarations use `StaticCpuLocalCell<T>`.
-  Calls such as `COUNTER.load()` stay the same. Helpers taking a static cell need `&'static StaticCpuLocalCell<T>` to compute its template offset.
-  Dynamic cells and `cpu_local!` objects retain their arrays and remote access rules.
-  Compile tests should cover the static helper and reject borrows that outlive their IRQ guard.
+The [image ABI](the-kernelet-abi.md#the-three-tables) determines how vOSTD finds the record.
+ABI 10 supplies offsets for the Linux task lookup used by the array baseline.
+The single-pointer layout requires ABI 11, which passes the GS displacement in `BootArgs.gs_vrec`.
+The endovisor validates the image’s static data template and copies it once per carrier after relocation.
+A version mismatch fails registration with `EPROTO`. Invalid template bounds yield `ENOEXEC`.
+
+In layout 3, `cpu_local_cell!` declares a `StaticCpuLocalCell<T>`.
+A call such as `COUNTER.load()` selects the running carrier’s copy.
+A helper that accepts a static cell takes `&'static StaticCpuLocalCell<T>` because the cell’s address identifies its offset within the template.
+Dynamic cells and `cpu_local!` objects keep their arrays, including support for remote access where the API permits it.
 
 ### Memory per carrier
 
@@ -207,7 +209,7 @@ With an 80-byte template, the slab allocator used 1,024 bytes for this request.
 A separate 512-byte carrier plus a two-page allocation for the record and variables used 7.5 KiB more.
 The saving depends on template size and alignment.
 
-### How the measurements were taken
+## How the measurements were taken
 
 - **Setup.** AMD EPYC 9335, QEMU 10.2.1 with KVM, two virtual processors and Linux 6.16 with `preempt=full`.
   All layouts used the same host build with address randomization disabled. Only layout 4 used the reserved GS window.
@@ -253,14 +255,12 @@ With 64 carriers and no extra reads, the ranges across five boots were 306–311
 These ranges overlap. The medians alone cannot establish a 10 ns cost for the second slot.
 The window was the most expensive layout at every working set size.
 
-## Open questions
+These synthetic rotations measure the cost of handing off a CPU. They do not predict application throughput or tail latency.
 
-How much do these savings improve application throughput and tail latency when many sandboxes share a CPU?
-The synthetic handoff test measures the cost of rotating carriers. It cannot answer that workload question.
-The policy for a guest preemption count that reaches its 31-bit limit also remains open.
+<div class="recap">
 
-## Decision and follow-up
+**Recap.** Layout 3 keeps the vCPU record and its static cells together for the carrier’s lifetime.
+The guest follows one GS pointer and adds a fixed offset.
+The host can switch carriers without remapping pages or copying live control fields.
 
-We recommend **layout 3 for static copyable cells**.
-It removes the Linux task lookup and keeps a single copy of the control state in the carrier.
-A carrier switch requires only a pointer update on the host CPU. The scheduling and interrupt delivery rules stay the same.
+</div>
