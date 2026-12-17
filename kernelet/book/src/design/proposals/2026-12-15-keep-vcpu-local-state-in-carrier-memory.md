@@ -26,7 +26,7 @@ The variables stay in place, even if Linux moves the carrier to another CPU.
 How much does a faster read cost at switch time?
 We measured dependent reads and handoffs among 64 carriers on one CPU with no extra page reads (medians, Linux 6.16).
 
-| Layout | How the guest finds a variable | Extra work at handoff | Read (ns) | Handoff (ns) |
+| Layout | How the guest finds a variable | Extra work at handoff | Ordinary cell read (ns) | Handoff (ns) |
 |---|---|---|---:|---:|
 | 1. Array | Follow the Linux task to the carrier, then index an array by vCPU ID. | None | 4.106 | 309 |
 | 2. Linux task | Find the carrier’s data via the Linux task. | None | 2.991 | 311 |
