@@ -6,34 +6,17 @@
 
 ## 1. Scheduling isolation
 
-**For scheduling, treat the guest kernel like a user program even though it runs in kernel mode.**
-
-What stops a malicious guest from disabling interrupts, disabling preemption and looping forever?
-Our [threat model](../../introduction/threat-model.md#who-has-to-be-trusted) allows the untrusted **kernel proper**
-to do all three in safe Rust. The key is what the first two operations mean.
-The trusted guest runtime, **vOSTD**, defines which controls the kernel proper can use.
-
-- Masking interrupts tells vOSTD to defer **virtual interrupts** on the current virtual CPU (vCPU).
-  The kernel proper cannot directly enable or disable the CPU's hardware interrupts.
-  A physical timer interrupt still reaches Linux.
-- Taking a preemption guard prevents the **guest scheduler** from switching tasks on this vCPU.
-  vOSTD updates a guest counter. The kernel proper cannot change Linux's `preempt_count`.
-
-For a user program, CPU privilege checks enforce this boundary.
-For the kernel proper, safe Rust and vOSTD enforce it.
-**Both can refuse to yield. Neither can turn off host preemption.**
-
 ### Without kernel preemption, Linux cannot reclaim the CPU from a malicious guest kernel
 
-So why can the loop still keep the CPU?
-Suppose a thread from another sandbox is ready to run.
-Compare what happens when a physical timer interrupt catches the very same loop in two places.
+Suppose a guest kernel spins forever while a thread from another sandbox waits for the same CPU.
+What happens when a physical timer interrupt catches that loop in a user program or in the guest kernel?
 
 **In a user program**, Linux sets `need_resched` when another thread should run.
 Before returning to user space, Linux checks that flag and can switch threads.
 The program never has to make a system call.
 
-**In the guest kernel**, the loop runs on a Linux thread called a **carrier**. Each vCPU has one.
+**In the guest kernel**, the loop runs on a Linux thread called a **carrier**.
+Each guest virtual CPU (vCPU) has one.
 The timer still interrupts the carrier, and Linux can still set `need_resched`.
 But the saved instruction is in kernel mode, so Linux takes its ordinary kernel return path.
 
@@ -54,15 +37,28 @@ even though `need_resched` has been set the entire time.
 Kernelet currently closes this gap with a [watch timer](../sharing-a-processor-politely.md).
 It polls for a pending reschedule and can redirect the carrier to a stub that yields on the guest's behalf.
 
+### Our insight: For scheduling, a Kernelet guest is like a user program
+
+The guest runs in kernel mode. What if it disables interrupts and preemption before entering the loop?
+Our [threat model](../../introduction/threat-model.md#who-has-to-be-trusted) allows the untrusted **kernel proper**
+to run that loop in safe Rust. The trusted guest runtime, **vOSTD**, limits what the kernel proper can disable.
+
+- Masking interrupts defers **virtual interrupts** on the current vCPU.
+  The kernel proper cannot directly enable or disable hardware interrupts.
+  A physical timer interrupt still reaches Linux.
+- Taking a preemption guard prevents the **guest scheduler** from switching tasks on this vCPU.
+  vOSTD updates a guest counter. The kernel proper cannot change Linux's `preempt_count`.
+
+For a user program, CPU privilege checks enforce this boundary.
+For the kernel proper, safe Rust and vOSTD enforce it.
+**Both can refuse to yield. Neither can turn off host preemption.**
+
 ### Our approach: Add a scheduling point on interrupt return
 
-Think back to the application stuck in an infinite loop.
-The timer interrupt gives Linux control.
-The scheduling point **before returning to user space** lets Linux run another thread.
-
-We add a scheduling point **before returning to the guest kernel** for exactly the same reason.
-If Linux has already set `need_resched`, it can act on that request immediately,
-without waiting for the watch timer or for the guest to yield.
+The timer already gives Linux control in both cases.
+Linux can preempt the looping user program because it checks for a reschedule **before returning to user space**.
+We add the same check **before returning to the guest kernel**.
+Linux can then act on `need_resched` without waiting for the watch timer or for the guest to yield.
 
 ```mermaid
 flowchart TB
