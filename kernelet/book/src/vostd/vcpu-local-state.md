@@ -187,11 +187,9 @@ Tests also covered out-of-order release, nesting under the explicit mask and pen
 
 ## Image layout and static cells
 
-The [image ABI](../design/the-kernelet-abi.md#the-three-tables) determines how vOSTD finds the record.
-ABI 10 supplies offsets for the Linux task lookup used by the array baseline.
-The single-pointer layout requires ABI 11, which passes the GS displacement in `BootArgs.gs_vrec`.
-The endovisor validates the image’s static data template and copies it once per carrier after relocation.
-A version mismatch fails registration with `EPROTO`. Invalid template bounds yield `ENOEXEC`.
+The endovisor passes the GS slot offset to vOSTD in the [boot arguments](../design/the-kernelet-abi.md#the-three-tables) as `BootArgs.gs_vrec`.
+It validates the image’s static data template and copies it once per carrier after relocation.
+Invalid template bounds cause image registration to fail with `ENOEXEC`.
 
 In layout 3, `cpu_local_cell!` declares a `StaticCpuLocalCell<T>`.
 A call such as `COUNTER.load()` selects the running carrier’s copy.
