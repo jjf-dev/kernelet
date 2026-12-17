@@ -20,6 +20,7 @@
 - [Into user mode and back](design/into-user-mode-and-back.md)
 - [Tasks and virtual CPUs](design/tasks-and-virtual-cpus.md)
 - [Virtual interrupts](design/virtual-interrupts.md)
+- [vCPU-local state](design/vcpu-local-state.md)
 - [Sharing a processor politely](design/sharing-a-processor-politely.md)
 - [Stopping a kernelet](design/stopping-a-kernelet.md)
 - [Tenant memory on Linux's page tables](design/tenant-memory-on-linux-page-tables.md)
@@ -31,7 +32,6 @@
     - [2026-10-31 Reduce syscall overhead](design/proposals/2026-10-31-reduce-syscall-overhead.md)
     - [2026-11-08 TypedIO](design/proposals/2026-11-08-typed-io.md)
     - [2026-11-09 FPU state management](design/proposals/2026-11-09-fpu-state-management.md)
-    - [2026-12-15 Keep vCPU-local state in carrier memory](design/proposals/2026-12-15-keep-vcpu-local-state-in-carrier-memory.md)
     - [2026-12-15 Carrier scheduling isolation and time slice extensions](design/proposals/2026-12-15-carrier-scheduling.md)
 
 # Endovisor
