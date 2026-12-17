@@ -72,54 +72,45 @@ The endovisor, Kernelet's host-side module, can tell **whose instruction would r
 
 ### Where the interrupt return path changes
 
-**Linux decides which return path to take.**
-The first block shows the scheduling part of Linux 6.16's
-[`irqentry_exit()` in `kernel/entry/common.c`](https://github.com/torvalds/linux/blob/v6.16/kernel/entry/common.c#L319-L349).
-The middle branch is the proposed change. Both blocks are pseudocode.
+The new scheduling point is in **Linux's interrupt return path**, just before the CPU resumes guest code.
+The endovisor identifies the guest return. Linux checks `need_resched()` and calls its existing
+[`preempt_schedule_irq()`](https://github.com/torvalds/linux/blob/v6.16/kernel/sched/core.c#L7091-L7115)
+to choose which host thread runs next.
+
+This pseudocode shows the scheduling part of Linux 6.16's
+[`irqentry_exit()`](https://github.com/torvalds/linux/blob/v6.16/kernel/entry/common.c#L319-L349).
+The middle branch is new. The `klet_` helpers represent the endovisor's part of the protocol.
 
 ```c
-// Linux, after handling a physical interrupt.
-// regs describes the code that Linux is about to resume.
+// Linux, kernel/entry/common.c, after handling a physical interrupt.
 void irqentry_exit(regs, state) {
-    if (user_mode(regs))
+    if (user_mode(regs)) {
         irqentry_exit_to_user_mode(regs);       // Existing user path
-    else if (klet_safe_guest_return(current, regs, state))
-        klet_return_to_guest(regs);             // New Kernelet path
-    else
+    } else if (klet_safe_guest_return(current, regs, state)) {
+        // Returning to the Kernelet guest on this carrier.
+        for (;;) {
+            if (klet_must_exit(current)) {
+                klet_redirect_to_exit(regs);
+                break;
+            }
+            if (need_resched()) {
+                preempt_schedule_irq();         // New scheduling point
+                continue;                       // Recheck guest work
+            }
+            if (klet_prepare_guest_return(regs))
+                break;                          // Guest or virtual IRQ
+        }
+    } else {
         normal_kernel_irq_exit(regs, state);    // Existing kernel path
-}
-```
-
-**The endovisor handles the middle branch.**
-The endovisor checks the saved instruction pointer and whether the carrier is inside a host service.
-Only a safe return to the guest image enters `klet_return_to_guest()`.
-In the loop below, first follow the case where extensions are disabled and `try_guest_rseq_grant` returns false.
-
-```c
-// Kernelet endovisor, still running in the host.
-void klet_return_to_guest(regs) {
-    for (;;) {
-        if (must_exit(current)) {               // Stop or fatal signal
-            redirect_to_exit(regs);
-            return;
-        }
-
-        // Resume the guest instruction or deliver a virtual interrupt.
-        target = guest_resume_target(regs);
-        if (resched_pending()) {
-            if (!try_guest_rseq_grant(target))  // Optional, see part 2
-                schedule_from_irq_exit();       // Linux picks a thread
-            continue;                           // Recheck before resuming
-        }
-        if (commit_return_if_ready(regs, target))
-            return;
     }
 }
 ```
 
-In our example, Linux wants to run the other sandbox, so it reaches `schedule_from_irq_exit()`.
-If the sandbox holding the lock is stopped while its carrier is away,
-the next pass through the loop catches the stop before another guest instruction runs.
+Imagine Linux selects the other sandbox at `preempt_schedule_irq()`.
+The carrier pauses **inside that call**. When Linux runs it again, the call returns.
+The `continue` takes us back to the stop check because the sandbox may have been stopped while the carrier was away.
+Linux can also select the same carrier immediately.
+Either way, the guest never has to cooperate.
 
 ## 2. A short extension when Linux would schedule
 
@@ -140,9 +131,19 @@ A host timer enforces the deadline even if the thread never gives the CPU back.
 
 </div>
 
-We propose using the same policy for carriers.
 Assume Linux 6.16 has the upstream rseq support backported.
-The call to `try_guest_rseq_grant(target)` in the endovisor loop connects that support to Kernelet.
+We change just the scheduling decision inside the Kernelet branch above.
+When a reschedule is pending, the host can give the guest a chance to finish first.
+
+```c
+// Replace the need_resched() block in the guest return loop.
+if (need_resched()) {
+    target = klet_guest_resume_target(regs);
+    if (!try_guest_rseq_grant(target))
+        preempt_schedule_irq();         // Same Linux scheduling point
+    continue;                           // Recheck after grant or schedule
+}
+```
 
 1. **Recognize the critical section.** The trusted guest runtime, vOSTD, takes a preemption guard
    before trying a spin lock. The host treats that guard or an active virtual interrupt dispatch
@@ -200,7 +201,6 @@ Linux retains control even if we leave extensions off.
 <details>
 <summary>Which interrupt returns can the hook handle?</summary>
 
-Assume the upstream rseq scheduling support has been backported to Linux 6.16.
 On a dynamic-preemption kernel, call the hook from
 [`irqentry_exit()`](https://github.com/torvalds/linux/blob/v6.16/kernel/entry/common.c#L319-L349)
 before the ordinary kernel preemption check.
@@ -213,8 +213,15 @@ For instance, an interrupt inside `vcpu_on_spin` must return to the host service
 The check applies only to the outermost interrupt return, with physical interrupts enabled
 in the saved frame and Linux in a context where it can schedule safely.
 
+Linux calls [`preempt_schedule_irq()` on IRQ exit](https://github.com/torvalds/linux/blob/v6.16/kernel/entry/common.c#L294-L304)
+with local interrupts disabled and a zero host preemption count.
+The saved interrupt flag describes the interrupted code. The CPU still has interrupts disabled at the call site.
+The function rechecks `need_resched()` internally. The outer loop also checks for termination and virtual interrupts.
+The pseudocode shows the ordinary reschedule flag for `none`, `voluntary` and `full`.
+A host with lazy rescheduling must also account for the lazy flag in its return-work test.
+
 A fatal signal or sandbox stop selects the [exit path](../stopping-a-kernelet.md#eviction).
-Otherwise the target is the interrupted instruction or an eligible
+Otherwise `klet_prepare_guest_return` checks for new work and prepares the interrupted instruction or an eligible
 [virtual interrupt upcall](../virtual-interrupts.md#the-upcall).
 Masked virtual interrupts stay pending.
 The host rechecks work and the return target after scheduling or a grant, since the carrier may have migrated
