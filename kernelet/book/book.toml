@@ -31,7 +31,8 @@ command = "mdbook-mermaid"
 
 # Keep published chapter URLs working after the book reorganization.
 [output.html.redirect]
-"/design/proposals/2026-12-15-keep-vcpu-local-state-in-carrier-memory.html" = "../vcpu-local-state.html"
+"/design/proposals/2026-12-15-keep-vcpu-local-state-in-carrier-memory.html" = "../../vostd/vcpu-local-state.html"
+"/design/vcpu-local-state.html" = "../vostd/vcpu-local-state.html"
 "/host/README.html" = "../runkl/README.html"
 "/host/runkl-design.html" = "../runkl/runkl-design.html"
 "/accepted-design/carrier-hooks.html" = "../design/carrier-hooks.html"

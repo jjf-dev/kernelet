@@ -189,7 +189,7 @@ The scheduler drains pending interrupts before inspecting the run queue. It clea
 ## Interrupts off, and guards
 
 Two separate fields in the record stand for the two ways a kernel defers work. As on a machine, masking interrupts holds off the handler, and a preemption guard holds off only the task switch.
-See [vCPU-local state](vcpu-local-state.md#how-do-the-two-guest-guards-work) for how image ABI 11 represents nested IRQ guards and explicit masking in one word.
+See [vCPU-local state](../vostd/vcpu-local-state.md#how-do-the-two-guest-guards-work) for how image ABI 11 represents nested IRQ guards and explicit masking in one word.
 
 - `irq_off` is the virtual interrupt flag, inverted. vOSTD sets it where OSTD's interrupts-off guard, `irq::disable_local()`, would clear the processor's flag, and clears it when the guard drops; the endovisor sets it when it redirects into the upcall, and the upcall clears it at the end. While it is set, the endovisor cannot redirect another upcall.
 - The **guard count**, the low bits of `preempt_info`, is how many preemption guards are held, counting spin locks that disable preemption; a lock that disables interrupts sets `irq_off` instead. What a guard *means* is that no task switch happens on this virtual CPU while it is held. An explicit `might_preempt` check sees the guard count and leaves the request pending. Dropping the guard does not schedule.
