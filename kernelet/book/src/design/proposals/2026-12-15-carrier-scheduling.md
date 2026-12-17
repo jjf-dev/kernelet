@@ -8,37 +8,46 @@
 
 **For scheduling, treat the guest kernel like a user program even though it runs in kernel mode.**
 
-How does Linux take the CPU away from a user program that does nothing but loop forever?
-A physical timer interrupt gives Linux control.
-If another thread should run, Linux sets `need_resched`.
-On the way back to user space, Linux checks that flag and can switch threads
-before the loop executes another instruction.
-The program never needs to make a system call.
+### Without kernel preemption, Linux cannot reclaim the CPU from a malicious guest kernel
 
-Now move the same loop into a Kernelet guest kernel.
+Our [threat model](../../introduction/threat-model.md) allows a guest kernel to run an infinite loop.
+Suppose a thread from another sandbox wakes up on the same CPU.
+Can Linux run that thread even if the guest never yields?
+
+Consider the same loop in a user program.
+A physical timer interrupt gives Linux control.
+Linux sets `need_resched` when another thread should run.
+Before returning to user space, Linux checks that flag and can switch threads.
+The program never has to make a system call.
+
+Now move the loop into the guest kernel.
 Linux runs each guest virtual CPU (vCPU) on a host thread called a **carrier**.
-Switching out the carrier would pause the entire vCPU and let another sandbox run.
-The timer still interrupts the loop. This time, the saved instruction points into kernel code.
+The timer still interrupts the carrier, and Linux can still set `need_resched`.
+But the interrupted instruction is in kernel mode, so Linux takes its ordinary kernel return path.
 
 <div class="background">
 
-**Linux: preemption models.**
-Linux checks for a reschedule before returning to user space under all three models.
-On return to kernel code, `preempt=full` allows preemption where it is safe.
-Under `preempt=none` or `voluntary`, kernel code can keep running until it reaches a scheduling point.
+**Linux: kernel preemption.**
+With `preempt=full`, Linux can switch threads on return to kernel code when preemption is safe.
+With `preempt=none` or `preempt=voluntary`, the ordinary kernel return path skips that check.
+Both modes rely on kernel code reaching a scheduling point, such as a call to `cond_resched()`.
 
 </div>
 
-Under `none` or `voluntary`, Linux can therefore resume the guest loop with `need_resched` still set.
-Our [threat model](../../introduction/threat-model.md) allows a hostile guest kernel.
-We cannot rely on it to reach a scheduling point.
+A malicious guest can avoid every such call.
+Under `none` or `voluntary`, each timer interrupt can end with Linux resuming the same loop,
+even though `need_resched` has been set the entire time.
+**Linux can interrupt the guest over and over without ever switching out its carrier.**
+
+Kernelet currently closes this gap with a [watch timer](../sharing-a-processor-politely.md).
+It polls for a pending reschedule and can redirect the carrier to a stub that yields on the guest's behalf.
 
 ### The same scheduling check at two return boundaries
 
-Kernelet's [watch timer](../sharing-a-processor-politely.md) currently polls for that pending request
-and can force the carrier to yield.
-Why wait for the watch timer when Linux already sees the request at the end of the original interrupt?
-We propose checking it **before returning to the guest**, just as Linux does before returning to user space.
+Why wait for the watch timer to rediscover a request Linux already saw during the original interrupt?
+The user program shows us where to act.
+We propose checking for a reschedule **before returning to guest kernel code**,
+just as Linux does before returning to user space.
 
 ```mermaid
 flowchart TB
@@ -52,8 +61,8 @@ flowchart TB
 ```
 
 Follow either arrow into the diamond. If a reschedule is pending, Linux chooses the next host thread.
-If it switches out the carrier, the guest task stays on its vCPU.
-No guest task switch is needed.
+Switching out the carrier pauses the entire vCPU and lets the other sandbox run.
+The guest scheduler never has to switch tasks.
 
 ### Where the interrupt return path changes
 
