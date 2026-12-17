@@ -74,24 +74,62 @@ If Linux switches out the carrier, the whole vCPU pauses, including any guest ta
 When Linux selects the carrier again, it rechecks pending work before resuming that vCPU.
 This requires no guest task switch.
 
-### What the host must do before resuming the guest
+### Where the interrupt return path changes
 
-The endovisor checks that the current task owns the carrier, the interrupted instruction belongs to the guest image,
-and no Linux service or nested interrupt frame intervenes.
-The saved frame must have physical interrupts enabled and Linux must be able to schedule safely.
-Other returns follow the ordinary Linux path.
+Assume Linux 6.16 already has the upstream rseq time slice extension support.
+The proposed change to [`irqentry_exit()`](https://github.com/torvalds/linux/blob/v6.16/kernel/entry/common.c#L319-L349)
+is one extra test in the branch that returns to kernel code with interrupts enabled.
+The user-mode branch and the common interrupt-exit bookkeeping stay intact.
 
-At this boundary the host runs the following checks before ordinary kernel preemption can switch out the carrier.
-This ordering lets all three preemption modes apply the same policy.
+*Proposed pseudocode at the Linux call site.*
 
-1. **Check termination.** A sandbox stop or a fatal signal takes the carrier to the
-   [exit path](../stopping-a-kernelet.md#eviction). No extension can override it.
-2. **Check scheduling.** Identify the guest code to resume, including any safe, unmasked
-   [virtual interrupt upcall](../virtual-interrupts.md#the-upcall).
-   If Linux requests a reschedule, schedule on the Linux stack unless the host grants the extension in part 2.
-   When the carrier runs again, repeat the checks. It may have migrated or the sandbox may have stopped.
-3. **Resume the guest.** Recheck pending host work before returning to the interrupted instruction or entering the upcall.
-   Masked virtual interrupts stay pending. They cannot block termination or scheduling.
+```diff
+- if (IS_ENABLED(CONFIG_PREEMPTION))
++ if (IS_ENABLED(CONFIG_PREEMPTION) && !kernelet_irq_return(regs))
+      irqentry_exit_cond_resched();
+```
+
+The hook returns false for an ordinary Linux return, including a carrier interrupted inside a host service.
+It returns true only after handling a guest return.
+It runs first so that `full` cannot switch the carrier out before the extension decision.
+On a dynamic-preemption kernel the hook still runs under `none` and `voluntary`,
+even when Linux disables the ordinary kernel preemption check.
+
+*Proposed pseudocode for `kernelet_irq_return(regs)`.*
+
+```c
+while (safe_guest_return(current, regs)) {
+    if (must_exit(current)) {
+        redirect_to_exit(regs);
+        return true;
+    }
+
+    target = guest_resume_target(regs);
+    if (resched_pending()) {
+        if (!try_guest_rseq_grant(target))
+            schedule_from_irq_exit();
+        continue;
+    }
+    if (commit_return_if_ready(regs, target))
+        return true;
+}
+return false;
+```
+
+On each pass the endovisor verifies that the current carrier is returning to guest kernel text
+outside host services and nested interrupts, with Linux preemption allowed.
+It selects the interrupted instruction or an eligible [virtual interrupt upcall](../virtual-interrupts.md#the-upcall).
+A masked virtual interrupt stays pending. A stop or fatal signal selects the [exit path](../stopping-a-kernelet.md#eviction).
+
+With extensions disabled, `try_guest_rseq_grant` always fails.
+Linux schedules on its own stack and repeats the checks when the carrier runs again.
+With extensions enabled, the adapter in [part 2](#2-a-short-extension-when-linux-would-schedule)
+uses the backported rseq policy with the guest's request.
+A successful grant consumes the pending request and arms the host timer, so the next pass can resume the guest.
+The final check retries if host work arrived or the selected target changed in the meantime.
+
+Only the call site is a one-line change.
+The [integration work](#integration) includes the carrier hook, the adapter and the vOSTD handback service.
 
 Under the [threat model](../../introduction/threat-model.md), the kernel proper can be hostile.
 It can prevent trusted vOSTD from reaching an unlock, but it cannot mask physical interrupts.
