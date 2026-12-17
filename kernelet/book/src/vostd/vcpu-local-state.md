@@ -4,7 +4,7 @@
 The vCPU record and static copyable cells stay in the carrier’s allocation.
 When Linux switches carriers, the endovisor changes which record the pointer selects.
 
-A [carrier](carriers.md) is the Linux thread that runs a guest vCPU.
+A [carrier](../design/carriers.md) is the Linux thread that runs a guest vCPU.
 Suppose carriers A and B from different sandboxes take turns on one host CPU.
 Each guest calls its processor vCPU 0.
 How can the same instruction in each guest find its own current task?
@@ -19,7 +19,7 @@ When B takes over, the host changes the pointer to B’s record. Both carriers�
 
 - **Follow the blue arrows (1 and 2).** Linux’s `current_task` points to a `task_struct`. Its `carrier_hooks` pointer leads to carrier A.
   Layout 1 reads A’s vCPU ID to index a separate array for each variable.
-  Layout 2 puts the variables inside A, just after its [vCPU record](tasks-and-virtual-cpus.md#the-virtual-cpu-record) (`vrec`).
+  Layout 2 puts the variables inside A, just after its [vCPU record](../design/tasks-and-virtual-cpus.md#the-virtual-cpu-record) (`vrec`).
 - **Follow the green arrow (layout 3).** The slot at `GS.base + D` points straight to `A.vrec`.
   The guest finds `CURRENT_TASK_PTR` at a fixed offset from that address.
 - **Address data directly through GS (4 and 5).** Imagine replacing the green slot with a window onto A’s pages (4).
@@ -127,7 +127,7 @@ value = load_u32(base + 128 + 24)
 
 Whenever guest code can run, the local slot must point to its carrier’s record.
 The endovisor installs the pointer on first attachment and clears it on detach.
-Linux [preemption notifiers](virtual-interrupts.md#the-watch-timer) clear the slot on switch-out and set it on switch-in before rearming the watch timer.
+Linux [preemption notifiers](../design/virtual-interrupts.md#the-watch-timer) clear the slot on switch-out and set it on switch-in before rearming the watch timer.
 Host preemption stays disabled during these updates.
 
 | Event | Slot on CPU 0 | Slot on CPU 1 |
@@ -142,9 +142,9 @@ Host preemption stays disabled during these updates.
 If Linux moves A to another CPU after the first load, the saved pointer still identifies A’s allocation.
 Only the pointer value can travel with A. The address of the GS slot belongs to the original host CPU.
 
-A [virtual interrupt handler](virtual-interrupts.md#the-upcall) can change A’s variable and request rescheduling.
+A [virtual interrupt handler](../design/virtual-interrupts.md#the-upcall) can change A’s variable and request rescheduling.
 It returns to the interrupted guest kernel code on A.
-Guest tasks can change vCPUs only at [explicit scheduling points](virtual-interrupts.md#guest-scheduling-points).
+Guest tasks can change vCPUs only at [explicit scheduling points](../design/virtual-interrupts.md#guest-scheduling-points).
 The two loads contain no such point. vOSTD must discard the address before any call that can switch guest tasks.
 
 The address stays valid, but the handler can access the same value.
@@ -176,7 +176,7 @@ Releasing a guard decrements the count. A later `might_preempt()` can act on the
 The IRQ guard counts live guards so dropping them out of order cannot enable delivery too early.
 The explicit bit keeps delivery masked during startup and interrupt handling, even when the count returns to zero.
 On release of the last guard with no explicit mask, vOSTD switches from count 1 to the explicit bit in one step.
-It [drains pending events](virtual-interrupts.md#delivery-when-interrupts-are-unmasked) before clearing that bit, preserving any guard a handler acquired.
+It [drains pending events](../design/virtual-interrupts.md#delivery-when-interrupts-are-unmasked) before clearing that bit, preserving any guard a handler acquired.
 
 ### Correctness across switches
 
@@ -187,7 +187,7 @@ Tests also covered out-of-order release, nesting under the explicit mask and pen
 
 ## Image layout and static cells
 
-The [image ABI](the-kernelet-abi.md#the-three-tables) determines how vOSTD finds the record.
+The [image ABI](../design/the-kernelet-abi.md#the-three-tables) determines how vOSTD finds the record.
 ABI 10 supplies offsets for the Linux task lookup used by the array baseline.
 The single-pointer layout requires ABI 11, which passes the GS displacement in `BootArgs.gs_vrec`.
 The endovisor validates the image’s static data template and copies it once per carrier after relocation.

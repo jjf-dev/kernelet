@@ -20,7 +20,6 @@
 - [Into user mode and back](design/into-user-mode-and-back.md)
 - [Tasks and virtual CPUs](design/tasks-and-virtual-cpus.md)
 - [Virtual interrupts](design/virtual-interrupts.md)
-- [vCPU-local state](design/vcpu-local-state.md)
 - [Sharing a processor politely](design/sharing-a-processor-politely.md)
 - [Stopping a kernelet](design/stopping-a-kernelet.md)
 - [Tenant memory on Linux's page tables](design/tenant-memory-on-linux-page-tables.md)
@@ -54,3 +53,4 @@
 # vOSTD
 
 - [vOSTD API](vostd/README.md)
+- [vCPU-local state](vostd/vcpu-local-state.md)
