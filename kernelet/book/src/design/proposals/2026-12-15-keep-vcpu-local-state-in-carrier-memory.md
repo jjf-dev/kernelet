@@ -91,26 +91,17 @@ The apparent IRQ penalty in layout 5 largely disappears [when both layouts inlin
 
 ### How close is a guard pair to Linux?
 
-A separate experiment measured three variants of layout 3 alongside Linux’s own operations on the same CPU.
-The two run-time variants use either `#[inline(always)]` or `#[inline]` on the vCPU-local accessors.
-Values are **nanoseconds per disable/restore pair**.
+With **one GS pointer**, disabling and restoring guest preemption took **0.070 ns more than Linux** per pair (about 15%).
+This separate experiment measured layout 3 and Linux on the same CPU.
+All times are in nanoseconds per pair.
 
-| GS offset | Guest preemption | Linux preemption | Guest IRQ | Linux IRQ off/on | Linux IRQ save/restore |
-|---|---:|---:|---:|---:|---:|
-| Fixed | 0.466 | 0.453 | 1.233 | 3.624 | 3.697 |
-| Run-time, forced inline | 0.523 | 0.453 | 1.019 | 3.641 | 3.692 |
-| Run-time, ordinary inline | 0.523 | 0.453 | 1.018 | 3.640 | 3.694 |
+| Operation | Layout 3 | Linux | Layout 3 − Linux |
+|---|---:|---:|---:|
+| Disable and re-enable preemption | 0.523 | 0.453 | +0.070 |
+| Mask interrupts and restore the prior state | 1.018 | 3.694 | −2.676 |
 
-Linux updates its preemption count directly through GS.
-With a run-time offset, layout 3 took 0.070 ns longer per pair than Linux.
-Linux IRQ operations control hardware interrupts under KVM. The guest mask controls delivery to one vCPU and leaves Linux free to interrupt the carrier.
-The Linux IRQ figures give a sense of scale.
-
-### What does a run-time GS offset cost?
-
-Encoding the displacement in the instruction saved 0.057 ns per preemption guard pair in the comparison above.
-Linux can assign the module a different per-CPU slot, so the proposed design reads the displacement supplied at boot.
-Both inlining choices gave the same preemption result. We use ordinary `#[inline]` on the vCPU-local accessors.
+The IRQ numbers give a sense of scale.
+The guest guard masks virtual interrupts on one vCPU, while Linux’s `local_irq_save()` and `local_irq_restore()` control hardware interrupt delivery under KVM.
 
 ## Proposed change
 
@@ -218,7 +209,7 @@ The saving depends on template size and alignment.
   Layouts 2, 3 and 5 shared the carrier allocation, scalar accessors and IRQ depth checks.
 - **Sampling.** The five layouts ran in rotating order over five boots each.
   Guest timings are medians of seven rounds of 200,000 iterations per boot, then medians across boots.
-  The IRQ inlining comparison used five boots per layout. The Linux comparison used seven per variant, with interrupts enabled at the start of each batch.
+  The IRQ inlining comparison used five boots per layout. The Linux comparison used seven boots, with interrupts enabled at the start of each batch.
 - **Handoffs.** Equal-priority Linux FIFO carriers shared one CPU while the controller ran on the other.
   After 1,000 warm-up turns, each carrier read one byte per selected page and yielded 10,000 times on its Linux stack.
   Dividing elapsed time by total yields gives the handoff cost. Linux recorded 640,000–640,002 switches per 640,000 yields.
