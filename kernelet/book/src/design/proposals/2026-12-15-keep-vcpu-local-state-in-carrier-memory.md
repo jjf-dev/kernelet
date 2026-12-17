@@ -4,13 +4,13 @@
 - Author(s): Jianfeng Jiang
 - Discussion: [PR #69](https://github.com/TongmingLAIC/kernelet/pull/69)
 - Affected chapters: [Tasks and virtual CPUs](../tasks-and-virtual-cpus.md), [Virtual interrupts](../virtual-interrupts.md), [Sharing a processor politely](../sharing-a-processor-politely.md), [The kernelet ABI](../the-kernelet-abi.md), [Endovisor interfaces](../../endovisor/README.md), [vOSTD API](../../vostd/README.md)
-- Implementation or experiments: [Implementation PR #76](https://github.com/TongmingLAIC/kernelet/pull/76) and [four layouts on Linux 6.16 after PR #71](#validation-and-evidence)
+- Implementation or experiments: [Implementation PR #76](https://github.com/TongmingLAIC/kernelet/pull/76) and [five layouts on Linux 6.16 after PR #71](#validation-and-evidence)
 
 ## Summary
 
 We recommend **one GS-relative pointer per Linux CPU**. It points to the vCPU record embedded in the running carrier. The endovisor allocates the carrier, the record and the carrier's copy of the static cells together. The cells immediately follow the record. The endovisor changes the pointer when Linux switches carriers. The cells, the guest preemption count and the virtual interrupt state stay at stable addresses.
 
-This choice targets hosts where many kernelets take turns on each CPU. With 64 carriers and no extra page reads, a [handoff](#many-carriers-sharing-one-linux-cpu) took 311 ns with one pointer, 316 ns on mainline and 2,326 ns with a remapped GS window. Both GS designs reached the [measurement floor](#one-guest-operation) for integer reads.
+This choice targets hosts where many kernelets take turns on each CPU. With 64 carriers and no extra page reads, a [handoff](#many-carriers-sharing-one-linux-cpu) took 308 ns with one GS pointer, 309 ns on mainline, 318 ns with a second GS slot for control state and 2,276 ns with a remapped GS window. The second slot saved about 0.07 ns per [guest preemption guard pair](#one-guest-operation) and required saving and restoring two live fields on each handoff.
 
 ## Problem and motivation
 
@@ -116,6 +116,7 @@ The last IRQ guard must preserve [delivery on unmask](../virtual-interrupts.md#d
 2. **Carrier tail via the Linux task.** Move static cells after the embedded record. Read `current_task` through GS and follow `task_struct.carrier_hooks` into the carrier. Add the offset from the hooks to the record. The host publishes these offsets at boot and needs no extra per-CPU pointer.
 3. **Carrier tail via one GS pointer.** Keep the same carrier layout as option 2. Publish the record address on each host CPU while its carrier runs. This saves the task lookup and costs a pointer update on switch-out and switch-in.
 4. **Remapped GS window.** Map the running carrier's pages at a fixed displacement from the Linux GS base. The value is directly addressable. The port of [PR #64](https://github.com/TongmingLAIC/kernelet/pull/64) updates page tables and invalidates cached address translations on every handoff.
+5. **Two GS slots.** Keep layout 3's pointer at `GS.base + D` and put two live 32-bit values in the next eight bytes. The guest accesses `preempt_info` at `D + 8` and `irq_off` at `D + 12` directly through GS. The two slots share a dedicated 64-byte cache line on each Linux CPU. On switch-out the endovisor saves the two values together as one 64-bit word in the outgoing carrier's record. On switch-in it restores the incoming word before publishing the pointer. While the carrier runs, the live GS fields are authoritative. Remote senders still write `pending` in the carrier's record.
 
 The arrows show the route to one value. The number in parentheses counts **dependent pointer reads** before the value access. Adding a field offset, reading the GS displacement and reading an integer index do not count as pointer reads. In particular, `vrec` is a field inside `klet_carrier`. Reaching it from the hooks takes only an addition.
 
@@ -125,6 +126,7 @@ The arrows show the route to one value. The number in parentheses counts **depen
 | 2. Linux task | GS → `task_struct` → `klet_carrier.hooks` → embedded `vrec` + cell offset (2) | Same route to `vrec` + field offset (2) |
 | 3. One GS pointer | GS → `vrec` + cell offset (1) | GS → `vrec` + field offset (1) |
 | 4. GS window | GS + window offset + cell offset (0) | GS + window offset + `preempt_info` offset (0) |
+| 5. Two GS slots | GS → `vrec` + cell offset (1) | GS + `D` + 8 (0) |
 
 ## Implementation and integration
 
@@ -143,13 +145,15 @@ Rebuild the endovisor and guest image together when moving to ABI 11. On accepta
 
 ## Validation and evidence
 
-We compared four builds based on [mainline at `f2f3f7640`](https://github.com/TongmingLAIC/kernelet/commit/f2f3f764084ac87ea2ce9c31ce66a100b20a5b24) after PR #71. Layouts 2 and 3 use the same tail allocation, scalar access code and packed IRQ state. Layout 3 uses the module's run-time GS displacement. Layouts 2 and 3 inline the static cell accessors and give the compiler an inlining hint for preemption guards and the local IRQ count helpers. The IRQ guard API and interrupt handlers retain their original inlining policy. Guest scheduling and interrupt delivery follow the same rules in all four builds.
+On December 17, 2026, we rebuilt all five layouts from [mainline at `f2f3f7640`](https://github.com/TongmingLAIC/kernelet/commit/f2f3f764084ac87ea2ce9c31ce66a100b20a5b24). Layouts 2, 3 and 5 share the carrier allocation, scalar accessors and IRQ depth checks from [PR #76 at `12278b41c`](https://github.com/TongmingLAIC/kernelet/commit/12278b41ccf5b6f030b40a1caa525957f8504e15). Layouts 3 and 5 both obtain `D` at run time. Layout 5 is a comparison build only. Guest scheduling and interrupt delivery follow the same rules in all five builds.
 
 The host was an AMD EPYC 9335 running QEMU 10.2.1 with KVM. Each VM had two processors and ran Linux 6.16 with `preempt=full`. The comparison used one host build with kernel address randomization disabled and space reserved for the largest window, rotating the order over five boots per layout. Only layout 4 used that window. The proposed implementation needs no window reservation.
 
 ### Memory per carrier
 
-The pointer test image has an 80-byte template. Its carrier has 448 fixed bytes including the record. Rounding the combined 528 bytes up to 64-byte alignment gives a 576-byte request. The slab allocator used 1,024 bytes for this request in the allocation test. The earlier prototype allocated a 512-byte carrier and two pages separately because its cells started a page after the record. Embedding the record and cells saved 7.5 KiB per carrier for that image. The saving depends on template size and alignment.
+Layouts 3 and 5 both request 576 bytes per carrier in the scalar benchmark. The fixed part occupies 448 bytes. The linked templates occupy 88 and 69 bytes respectively, and both requests round up to the same 64-byte boundary. Layout 5 saves the control word in the existing record. Its additional slot belongs to each Linux CPU.
+
+In a separate allocation test with an 80-byte template, the slab allocator used 1,024 bytes for the same 576-byte request. The earlier prototype allocated a 512-byte carrier and two pages separately because its cells started a page after the record. Embedding the record and cells saved 7.5 KiB per carrier for that image. The saving depends on template size and alignment.
 
 ### One guest operation
 
@@ -157,16 +161,31 @@ Each cell operation starts without a guard. Each guard measurement includes acqu
 
 | Layout | `u32` read | `u32` write | `u64` read | `u64` write | Guest preemption guard | Guest IRQ guard |
 |---|---:|---:|---:|---:|---:|---:|
-| 1. Array | 2.900 | 3.642 | 2.896 | 3.640 | 1.258 | 11.399 |
-| 2. Linux task | 0.417 | 0.692 | 0.417 | 0.693 | 1.046 | 1.612 |
-| **3. One GS pointer** | **0.226** | **0.226** | **0.226** | **0.226** | **0.523** | **1.019** |
-| 4. GS window | 0.226 | 0.226 | 0.226 | 0.227 | 0.528 | 1.113 |
+| 1. Array | 2.896 | 3.638 | 2.890 | 3.626 | 1.262 | 11.375 |
+| 2. Linux task | 0.417 | 0.692 | 0.417 | 0.692 | 1.061 | 2.248 |
+| **3. One GS pointer** | **0.226** | **0.226** | **0.226** | **0.226** | **0.522** | **1.096** |
+| 4. GS window | 0.226 | 0.226 | 0.226 | 0.226 | 0.565 | 1.103 |
+| 5. Two GS slots | 0.226 | 0.226 | 0.226 | 0.226 | 0.453 | 2.054 |
 
-The empty loop also took 0.226 ns. Independent iterations can overlap, so a result at that floor does not establish the latency of a dependent load. The guard columns include the work each implementation performs. In particular, the array uses two locked updates of `MASK_STATE`. Layouts 2 and 3 check the IRQ depth before incrementing it, update a local word and reuse the record within each operation. The window prototype uses a different control path. These columns cannot isolate the cost of a pointer read. The window’s preemption timings ranged from 0.453 to 0.567 ns across boots, which includes the single-pointer median.
+The empty loop took 0.226 ns. Independent iterations can overlap, so a result at that floor does not establish the latency of a dependent load. Layout 5 updates the preemption count directly with GS-relative `add` and `sub` instructions. Layout 3 loads the record pointer before each update. The window's preemption timings ranged from 0.452 to 0.582 ns across boots.
+
+### Why does the two-slot build take longer to mask virtual interrupts?
+
+The IRQ column times the entire guard pair. Layout 1 performs two locked updates of `MASK_STATE`. Layouts 2, 3 and 5 check the IRQ depth before incrementing it. Even with direct access to `irq_off`, layout 5 still needs the record to store `last_irq_mask` when masking an enabled vCPU and to check `pending` when releasing the last guard.
+
+The compiler inlined both IRQ guard operations in layout 3 but emitted two calls per iteration in layouts 2 and 5. In a separate five-boot comparison we added ordinary `#[inline]` hints to the guard entry point, constructor and destructor in all three builds. We verified in the disassembly that all three loops then contained the guard operations. Interrupt handlers were unchanged.
+
+| Layout | Default build (ns/pair) | Both guard operations inlined (ns/pair) |
+|---|---:|---:|
+| 2. Linux task | 2.248 | 1.634 |
+| **3. One GS pointer** | 1.096 | 1.103 |
+| 5. Two GS slots | 2.054 | 1.053 |
+
+With the guard operations inlined in both builds, layout 5 took 0.050 ns less per pair than layout 3. The change in ordering shows how sensitive this comparison is to the compiler’s inlining decisions.
 
 ### How close is a guard pair to Linux?
 
-We ran the fixed-offset prototype and two builds of [PR #76](https://github.com/TongmingLAIC/kernelet/pull/76) alongside a Linux 6.16 kernel module. In each boot, the module timed Linux's own operations in task context before the carrier ran the guest benchmark. The task could be preempted but stayed on one CPU. Interrupts were enabled at the start of each batch. We rotated the three images over seven boots each, using the same seven rounds of 200,000 iterations per boot. Values are **nanoseconds per disable/restore pair**.
+In a separate single-pointer experiment, we ran the fixed-offset prototype and two earlier builds of [PR #76](https://github.com/TongmingLAIC/kernelet/pull/76) alongside a Linux 6.16 kernel module. In each boot, the module timed Linux's own operations in task context before the carrier ran the guest benchmark. The task could be preempted but stayed on one CPU. Interrupts were enabled at the start of each batch. We rotated the three images over seven boots each, using the same seven rounds of 200,000 iterations per boot. Values are **nanoseconds per disable/restore pair**.
 
 | Single-pointer build | vOSTD preemption | Linux preemption | vOSTD virtual IRQ | Linux IRQ off/on | Linux IRQ save/restore |
 |---|---:|---:|---:|---:|---:|
@@ -174,7 +193,7 @@ We ran the fixed-offset prototype and two builds of [PR #76](https://github.com/
 | Four-layout build (`df2dcbe91`) | 0.523 | 0.453 | 1.019 | 3.641 | 3.692 |
 | Ordinary inline hints (`b0c199536`) | 0.523 | 0.453 | 1.018 | 3.640 | 3.694 |
 
-Linux's `preempt_disable()` and `preempt_enable()` update the current CPU's count directly through GS. Enabling preemption also checks whether Linux should schedule. The prototype took about 3% longer than Linux. The current implementation took 0.070 ns longer per pair (about 15%). These tight loops measure throughput. Linux provides a reference for direct per-CPU access, and the exact cost depends on the processor and kernel build.
+Linux's `preempt_disable()` and `preempt_enable()` update the current CPU's count directly through GS. Enabling preemption also checks whether Linux should schedule. The prototype took about 3% longer than Linux. The ordinary-inline build took 0.070 ns longer per pair (about 15%). These tight loops measure throughput. Linux provides a reference for direct per-CPU access, and the exact cost depends on the processor and kernel build.
 
 Linux's `local_irq_disable()` and `local_irq_enable()` execute `cli` and `sti` when the caller knows interrupts were enabled. The `local_irq_save()` and `local_irq_restore()` pair also saves and tests the previous interrupt flag. Both control the Linux CPU's hardware interrupt flag as seen under KVM. vOSTD updates a word that controls delivery to one vCPU. Linux can still interrupt the carrier, so the Linux IRQ timings serve only as a scale reference.
 
@@ -190,31 +209,33 @@ A separate loop puts the starting GS displacement in a private `u64` cell. The v
 
 | Layout | Independent reads (ns) | Dependent reads (ns) |
 |---|---:|---:|
-| 1. Array | 0.302 | 4.101 |
-| 2. Linux task | 0.226 | 2.965 |
-| **3. One GS pointer** | **0.226** | **2.051** |
-| 4. GS window | 0.226 | 1.132 |
+| 1. Array | 0.301 | 4.106 |
+| 2. Linux task | 0.227 | 2.991 |
+| **3. One GS pointer** | **0.226** | **2.047** |
+| 4. GS window | 0.226 | 1.145 |
+| 5. Two GS slots | 0.226 | 2.052 |
 
-The pointer adds 0.919 ns relative to the window on this processor. Following the Linux task adds another 0.914 ns. The array also reads the vCPU ID before indexing its cell.
+Layouts 3 and 5 both load the record pointer and then the cell. The second slot changes only the two control fields. A dependent cell read took about 2.05 ns in both builds, about 0.90 ns longer than direct access through the window. Following the Linux task adds another 0.94 ns. The array also reads the vCPU ID before indexing its cell.
 
 ### Many carriers sharing one Linux CPU
 
 Each carrier ran a different one-vCPU sandbox. Equal-priority Linux FIFO carriers shared one CPU while the controller ran on the other. A test-only service called `yield()` on the carrier's Linux stack. Each carrier warmed up for 1,000 turns and yielded 10,000 times. It read one byte from each page in its working set before each yield. The zero-page runs skipped those reads.
 
-The table gives **nanoseconds per handoff**, including the page reads, service call, Linux scheduling and endovisor callbacks. We divided elapsed time by total yields for each boot and took the median across boots. Across 640,000 yields per 64-carrier run, Linux recorded between 640,000 and 640,003 switches.
+The table gives **nanoseconds per handoff**, including the page reads, service call, Linux scheduling and endovisor callbacks. We divided elapsed time by total yields for each boot and took the median across boots. Across 640,000 yields per 64-carrier run, Linux recorded between 640,000 and 640,002 switches.
 
 | Layout | 2 carriers, 0 pages | 64 carriers, 0 pages | 64 carriers, 16 pages | 64 carriers, 64 pages |
 |---|---:|---:|---:|---:|
-| 1. Array | 237 | 316 | 368 | 745 |
-| 2. Linux task | 236 | 310 | 368 | 757 |
-| **3. One GS pointer** | **239** | **311** | **372** | **758** |
-| 4. GS window | 2,706 | 2,326 | 2,491 | 2,880 |
+| 1. Array | 237 | 309 | 359 | 714 |
+| 2. Linux task | 240 | 311 | 366 | 750 |
+| **3. One GS pointer** | **238** | **308** | **358** | **728** |
+| 4. GS window | 2,472 | 2,276 | 2,441 | 2,863 |
+| 5. Two GS slots | 237 | 318 | 372 | 754 |
 
-With 64 carriers and no extra reads, the pointer took 308–323 ns across boots and the array took 307–325 ns. The ranges overlap. The window cost about 2.01 µs more per handoff than the pointer in this workload. These synthetic rotations do not predict application tail latency.
+With 64 carriers and no extra reads, the observed ranges across five boots were 306–311 ns on mainline, 304–319 ns with one GS pointer and 305–322 ns with two GS slots. The two-slot median was 10 ns higher than the single-pointer median. The ranges overlap, so this difference cannot establish a fixed cost for saving and restoring the control word. The window cost about 1.97 µs more per handoff than the single pointer. These synthetic rotations do not predict application tail latency.
 
 ### Correctness across switches
 
-In five additional boots, a task held a guest preemption guard and computed a cell address. A timer handler took a guest IRQ guard, forced Linux to migrate the carrier, updated the cell and requested guest rescheduling. Across 25 migrations, the task found the same record and saw the handler's update at the saved address. The rescheduling request survived release of the preemption guard. The test also covered out-of-order release, nesting under the explicit mask and delivery of a pending tick with guest preemption disabled.
+We tested migration in five additional boots of layout 3 and five of layout 5. In each boot, a task held a guest preemption guard and computed a cell address. A timer handler took a guest IRQ guard, forced Linux to migrate the carrier, updated the cell and requested guest rescheduling. Across 25 migrations per layout, the task found the same record and saw the handler's update at the saved address. The rescheduling request survived release of the preemption guard. The test also covered out-of-order release, nesting under the explicit mask and delivery of a pending tick with guest preemption disabled.
 
 ## Open questions
 
