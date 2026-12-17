@@ -63,7 +63,6 @@ A test shows that the policy is the kernelet's and not Linux's. The test kernel 
 ## The virtual CPU record
 
 A carrier and the kernelet need a small amount of shared state per virtual CPU, and they need the kernelet to find it fast, since "which CPU am I on" is on the hottest path a kernel has. The **virtual CPU record** is that state: a C-layout structure the endovisor owns and both sides write.
-For the single-pointer lookup in image ABI 11 and its cost relative to the array lookup in ABI 10, see [vCPU-local state](../vostd/vcpu-local-state.md).
 
 *Simplified from `endovisor/kernelet.h`: `klet_vcpu_rec`.*
 
