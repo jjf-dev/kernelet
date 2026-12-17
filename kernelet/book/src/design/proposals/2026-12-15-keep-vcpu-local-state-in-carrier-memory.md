@@ -44,7 +44,7 @@ A second slot saves 0.07 ns per preemption guard pair without speeding up ordina
 
 ## Validation and evidence
 
-### Dependent reads
+### How many pointers does each access follow?
 
 The arrows show which pointers the guest follows.
 The count in parentheses excludes integer index reads, fixed offsets and the final value read.
@@ -57,17 +57,6 @@ The vCPU record (`vrec`) is embedded in the carrier, so the guest reaches it fro
 | **3. One GS pointer** | **GS → `vrec` + offset (1)** | **GS → `vrec` + offset (1)** |
 | 4. GS window | GS + window offset + variable offset (0) | GS + window offset + field offset (0) |
 | 5. Two GS slots | GS → `vrec` + offset (1) | GS + second slot offset (0) |
-
-Independent reads can overlap. To expose the cost of following pointers, the dependent loop uses each loaded `u64` as the GS displacement for the next iteration.
-Both loops isolate address lookup and the value read, excluding generic copy protection.
-
-| Layout | Independent reads (ns) | Dependent reads (ns) |
-|---|---:|---:|
-| 1. Array | 0.301 | 4.106 |
-| 2. Linux task | 0.227 | 2.991 |
-| **3. One GS pointer** | **0.226** | **2.047** |
-| 4. GS window | 0.226 | 1.145 |
-| 5. Two GS slots | 0.226 | 2.052 |
 
 Bypassing the Linux task saves 0.94 ns per dependent read (layouts 2 and 3).
 The second slot bypasses the record pointer only for the two control fields.
@@ -87,7 +76,9 @@ The guard columns include both acquisition and release. All values are **nanosec
 | 4. GS window | 0.226 | 0.226 | 0.226 | 0.226 | 0.565 | 1.103 |
 | 5. Two GS slots | 0.226 | 0.226 | 0.226 | 0.226 | 0.453 | 2.054 |
 
-The empty loop also took 0.226 ns. At this floor, only the dependent read test reveals the difference in load latency.
+The summary measures [read latency](#dependent-reads) by making each read wait for the previous result to supply its address.
+Here the CPU can overlap independent reads, so the figures measure throughput and several layouts reach the empty loop’s 0.226 ns per iteration.
+
 In the mainline array layout, vOSTD masks virtual interrupts even for a single integer copy.
 Its IRQ guard also performs two locked updates to a separate nesting counter.
 This accounts for part of the difference between the array and the other layouts.
@@ -244,6 +235,19 @@ The saving depends on template size and alignment.
 - **Handoffs.** Equal-priority Linux FIFO carriers shared one CPU while the controller ran on the other.
   After 1,000 warm-up turns, each carrier read one byte per selected page and yielded 10,000 times on its Linux stack.
   Dividing elapsed time by total yields gives the handoff cost. Linux recorded 640,000–640,002 switches per 640,000 yields.
+
+### Dependent reads
+
+Independent reads can overlap. To expose the cost of following pointers, the dependent loop uses each loaded `u64` as the GS displacement for the next iteration.
+Both loops isolate address lookup and the value read, excluding generic copy protection.
+
+| Layout | Independent reads (ns) | Dependent reads (ns) |
+|---|---:|---:|
+| 1. Array | 0.301 | 4.106 |
+| 2. Linux task | 0.227 | 2.991 |
+| **3. One GS pointer** | **0.226** | **2.047** |
+| 4. GS window | 0.226 | 1.145 |
+| 5. Two GS slots | 0.226 | 2.052 |
 
 ### Many carriers sharing one Linux CPU
 
