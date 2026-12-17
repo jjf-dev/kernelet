@@ -2,7 +2,7 @@ name: Deploy Kernelet book to GitHub Pages
 
 on:
   push:
-    branches: [main]
+    branches: [ci/kernelet-book-preview]
     paths:
       - kernelet/**
       - osdk/tests/examples_in_book/write_a_kernel_in_100_lines_templates/**
@@ -38,7 +38,7 @@ jobs:
       actions: write
 
   build:
-    if: github.repository == 'TongmingLAIC/kernelet' && github.ref == 'refs/heads/main' && inputs.operation != 'measure'
+    if: github.repository == 'jjf-dev/kernelet' && github.ref == 'refs/heads/ci/kernelet-book-preview' && inputs.operation != 'measure'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -48,6 +48,7 @@ jobs:
       - name: Check out the repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: docs/vcpu-local-control-slots
           persist-credentials: false
 
       - name: Configure Pages
