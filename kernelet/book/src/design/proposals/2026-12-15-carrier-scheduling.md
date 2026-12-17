@@ -42,12 +42,15 @@ even though `need_resched` has been set the entire time.
 Kernelet currently closes this gap with a [watch timer](../sharing-a-processor-politely.md).
 It polls for a pending reschedule and can redirect the carrier to a stub that yields on the guest's behalf.
 
-### The same scheduling check at two return boundaries
+### Our approach: Add a scheduling point on interrupt return
 
-Why wait for the watch timer to rediscover a request Linux already saw during the original interrupt?
-The user program shows us where to act.
-We propose checking for a reschedule **before returning to guest kernel code**,
-just as Linux does before returning to user space.
+Think back to the application stuck in an infinite loop.
+The timer interrupt gives Linux control.
+The scheduling point **before returning to user space** lets Linux run another thread.
+
+We add a scheduling point **before returning to the guest kernel** for exactly the same reason.
+If Linux has already set `need_resched`, it can act on that request immediately,
+without waiting for the watch timer or for the guest to yield.
 
 ```mermaid
 flowchart TB
@@ -60,22 +63,20 @@ flowchart TB
     style Q fill:#dcecff,stroke:#2463a6,stroke-width:2px,color:#122b48
 ```
 
-Follow either arrow into the diamond. If a reschedule is pending, Linux chooses the next host thread.
-Switching out the carrier pauses the entire vCPU and lets the other sandbox run.
-The guest scheduler never has to switch tasks.
+Follow either arrow into the diamond. Linux asks the same question in both cases.
+For a user program, Linux can switch out the interrupted thread.
+For Kernelet, it can switch out the carrier, pausing the entire vCPU without a guest task switch.
 
-### Where the interrupt return path changes
+**Where does the new scheduling point go in Linux?**
+The first branch of [`irqentry_exit()`](https://github.com/torvalds/linux/blob/v6.16/kernel/entry/common.c#L319-L349)
+already handles a return to user space.
+The proposed middle branch handles a return to the guest kernel.
+Both guest code and Linux services run in kernel mode, so Kernelet's host module, the endovisor,
+checks the saved instruction pointer and whether a host service is active.
 
-Linux can identify a return to user space from the saved privilege level.
-For a carrier, kernel mode could mean either guest code or a Linux service running on the guest's behalf.
-The endovisor, Kernelet's host-side module, checks **whose instruction would run next**.
-Only a safe return to guest code takes the new middle branch below.
-
-This pseudocode shows the scheduling part of Linux 6.16's
-[`irqentry_exit()`](https://github.com/torvalds/linux/blob/v6.16/kernel/entry/common.c#L319-L349).
-The `klet_` helpers belong to the endovisor.
-[`preempt_schedule_irq()`](https://github.com/torvalds/linux/blob/v6.16/kernel/sched/core.c#L7091-L7115)
-is Linux's existing entry into the scheduler at interrupt return.
+In the pseudocode below, the `klet_` helpers belong to the endovisor.
+The call to [`preempt_schedule_irq()`](https://github.com/torvalds/linux/blob/v6.16/kernel/sched/core.c#L7091-L7115)
+is the new scheduling point. The function itself already exists in Linux.
 
 ```c
 // Linux, kernel/entry/common.c, after handling a physical interrupt.
@@ -266,7 +267,7 @@ A grant stays with its original region. Nesting cannot transfer the grant or mov
 
 **When may Linux grant the request?**
 
-The host considers a request only at the [guest return scheduling point](#where-the-interrupt-return-path-changes).
+The host considers a request only at the [guest return scheduling point](#our-approach-add-a-scheduling-point-on-interrupt-return).
 With no pending reschedule, it starts no extension timer.
 With a reschedule, the host applies the [Linux return-work test](https://github.com/torvalds/linux/blob/v7.1/kernel/entry/common.c#L20-L55).
 Any other work that would block a native grant also blocks a carrier grant.
