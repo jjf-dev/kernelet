@@ -4,34 +4,41 @@
 - Author: Jianfeng Jiang
 - Discussion: [PR #70](https://github.com/TongmingLAIC/kernelet/pull/70)
 
-## What if Linux interrupts a lock holder?
-
-Imagine a sandbox with two virtual CPUs (vCPUs).
-A task on the first vCPU holds a spin lock. A task on the second is waiting for it.
-A physical timer interrupt arrives on the first CPU, and Linux wants to run a thread from another sandbox.
-
-The lock holder might be **2 µs away from unlocking**.
-Switch it out now and the waiter could spin until Linux runs the holder again.
-Or the holder might **never unlock**.
-Wait for it and the other sandbox could lose access to the CPU indefinitely.
-
-At the instant of the interrupt, both holders look the same to Linux.
-How can we give the first holder a chance to finish without trusting the second one to stop?
-
 ## 1. Scheduling isolation
 
 **For scheduling, treat the guest kernel like a user program even though it runs in kernel mode.**
-Before Linux returns from a physical interrupt to either one, it must have a chance to run another thread.
+
+How does Linux take the CPU away from a user program that does nothing but loop forever?
+A physical timer interrupt gives Linux control.
+If another thread should run, Linux sets `need_resched`.
+On the way back to user space, Linux checks that flag and can switch threads
+before the loop executes another instruction.
+The program never needs to make a system call.
+
+Now move the same loop into a Kernelet guest kernel.
+Linux runs each guest virtual CPU (vCPU) on a host thread called a **carrier**.
+Switching out the carrier would pause the entire vCPU and let another sandbox run.
+The timer still interrupts the loop. This time, the saved instruction points into kernel code.
+
+<div class="background">
+
+**Linux: preemption models.**
+Linux checks for a reschedule before returning to user space under all three models.
+On return to kernel code, `preempt=full` allows preemption where it is safe.
+Under `preempt=none` or `voluntary`, kernel code can keep running until it reaches a scheduling point.
+
+</div>
+
+Under `none` or `voluntary`, Linux can therefore resume the guest loop with `need_resched` still set.
+Our [threat model](../../introduction/threat-model.md) allows a hostile guest kernel.
+We cannot rely on it to reach a scheduling point.
 
 ### The same scheduling check at two return boundaries
 
-Linux runs each virtual CPU on a host thread called a **carrier**.
-Switching out that thread pauses the whole vCPU.
-The guest task can keep its lock, and Linux can give the physical CPU to the other sandbox.
-
-The diagram shows the scheduling rule that the two return paths share.
-Linux already applies it to user programs. We propose applying it to Kernelet too.
-For now, assume extensions are disabled.
+Kernelet's [watch timer](../sharing-a-processor-politely.md) currently polls for that pending request
+and can force the carrier to yield.
+Why wait for the watch timer when Linux already sees the request at the end of the original interrupt?
+We propose checking it **before returning to the guest**, just as Linux does before returning to user space.
 
 ```mermaid
 flowchart TB
@@ -44,42 +51,22 @@ flowchart TB
     style Q fill:#dcecff,stroke:#2463a6,stroke-width:2px,color:#122b48
 ```
 
-Follow the **Yes** arrow for the holder that never unlocks.
-Linux can switch out its carrier without waiting for the guest to call the host or enable virtual interrupts.
-When the carrier runs again, Linux repeats the check.
-The guest scheduler never has to switch tasks.
-
-### Why does Linux need help recognizing this case?
-
-<div class="background">
-
-**Linux: preemption models.**
-When Linux wants the current thread to give way, it sets a flag called `need_resched`.
-Linux checks that flag before returning to user space.
-On return to kernel code, `preempt=full` can act on it where preemption is safe.
-Under `preempt=none` or `voluntary`, kernel code can keep running until it reaches a scheduling point.
-
-</div>
-
-A carrier can be spinning in the guest kernel or executing a Linux service on the guest's behalf.
-Both run in kernel mode, so the saved privilege level alone cannot distinguish them.
-Under `none` or `voluntary`, Linux could return straight to the spin loop.
-Our [threat model](../../introduction/threat-model.md) allows a hostile guest kernel that never leaves that loop.
-
-The [current watch timer](../sharing-a-processor-politely.md) polls for a reschedule and can force the carrier to yield.
-Linux already has the pending request and the saved instruction pointer at interrupt return.
-The endovisor, Kernelet's host-side module, can tell **whose instruction would run next**.
+Follow either arrow into the diamond. If a reschedule is pending, Linux chooses the next host thread.
+If it switches out the carrier, the guest task stays on its vCPU.
+No guest task switch is needed.
 
 ### Where the interrupt return path changes
 
-The new scheduling point is in **Linux's interrupt return path**, just before the CPU resumes guest code.
-The endovisor identifies the guest return. Linux checks `need_resched()` and calls its existing
-[`preempt_schedule_irq()`](https://github.com/torvalds/linux/blob/v6.16/kernel/sched/core.c#L7091-L7115)
-to choose which host thread runs next.
+Linux can identify a return to user space from the saved privilege level.
+For a carrier, kernel mode could mean either guest code or a Linux service running on the guest's behalf.
+The endovisor, Kernelet's host-side module, checks **whose instruction would run next**.
+Only a safe return to guest code takes the new middle branch below.
 
 This pseudocode shows the scheduling part of Linux 6.16's
 [`irqentry_exit()`](https://github.com/torvalds/linux/blob/v6.16/kernel/entry/common.c#L319-L349).
-The middle branch is new. The `klet_` helpers represent the endovisor's part of the protocol.
+The `klet_` helpers belong to the endovisor.
+[`preempt_schedule_irq()`](https://github.com/torvalds/linux/blob/v6.16/kernel/sched/core.c#L7091-L7115)
+is Linux's existing entry into the scheduler at interrupt return.
 
 ```c
 // Linux, kernel/entry/common.c, after handling a physical interrupt.
@@ -106,34 +93,70 @@ void irqentry_exit(regs, state) {
 }
 ```
 
-Imagine Linux selects the other sandbox at `preempt_schedule_irq()`.
-The carrier pauses **inside that call**. When Linux runs it again, the call returns.
-The `continue` takes us back to the stop check because the sandbox may have been stopped while the carrier was away.
-Linux can also select the same carrier immediately.
-Either way, the guest never has to cooperate.
+Follow the looping carrier into `preempt_schedule_irq()`.
+If Linux picks the other sandbox, the carrier pauses **inside that call**.
+When Linux selects the carrier again, the call returns and `continue` takes us back to the stop check.
+If the sandbox was stopped in the meantime, the carrier exits before executing another guest instruction.
+Even a guest that masks virtual interrupts and never calls the host cannot veto that decision.
+
+That settles when Linux can take the CPU back. Now suppose the guest was about to release a spin lock.
+What happens to the vCPU waiting for that lock if Linux switches out the holder right here?
 
 ## 2. A short extension when Linux would schedule
 
-**If Linux is about to preempt a guest in a critical section, it can give the guest a few extra microseconds to finish.**
+**When Linux is about to preempt a guest in a critical section, it can give the guest a few extra microseconds to finish.**
 The host sets the deadline. The guest gives unused time back.
 
-Return to the holder that needs just 2 µs to unlock.
-Switching it out immediately can leave the other vCPU spinning until Linux schedules the holder again.
-Letting it run for those 2 µs may free the waiter before Linux runs the competing sandbox.
+Suppose the lock holder needs 2 µs to unlock.
+If Linux switches it out now, a waiter on a second vCPU may spin until Linux runs the holder again.
+Letting the holder finish could free the waiter almost immediately.
+But the holder could also loop forever, just like the guest in part 1.
+Linux cannot tell those cases apart at the instant of preemption.
+
+### How much time should Linux give the guest?
+
+We can apply the same principle as in part 1. What would Linux allow a user program to do here?
 
 <div class="background">
 
 **Linux: restartable sequences (rseq).**
-Linux 7.1 lets user threads request a
-[short time slice extension](https://docs.kernel.org/7.1/userspace-api/rseq.html#scheduler-time-slice-extensions).
+Linux 7.1 lets a user thread request a
+[time slice extension](https://docs.kernel.org/7.1/userspace-api/rseq.html#scheduler-time-slice-extensions).
 Linux decides whether to grant it when it would otherwise schedule.
-A host timer enforces the deadline even if the thread never gives the CPU back.
+The thread can return the grant early. A host timer enforces the deadline if it never does.
 
 </div>
 
-Assume Linux 6.16 has the upstream rseq support backported.
-We change just the scheduling decision inside the Kernelet branch above.
-When a reschedule is pending, the host can give the guest a chance to finish first.
+We propose that a carrier can defer scheduling only when Linux would let an eligible user thread do so.
+The host uses Linux's [rseq duration](https://github.com/torvalds/linux/blob/v7.1/kernel/rseq.c#L565-L575),
+**5 µs by default**, measured from the moment it grants the extra time.
+
+| Suppose Linux grants 5 µs | What happens to the waiter? | When does Linux reconsider scheduling? |
+|---|---|---|
+| The holder releases its last lock and leaves the critical section after 2 µs. | It can acquire the lock as soon as it becomes free. | The guest returns the grant with 3 µs unused. |
+| The holder loops forever. | It still waits for the lock. | The host timer requests scheduling at expiry, even with virtual interrupts masked. |
+
+Why do we need a timer again?
+The watch timer in part 1 polls to find out **whether Linux wants to schedule**.
+Here Linux has already decided to schedule and agreed to wait.
+It arms a one-shot timer only when it grants extra time, to enforce **how long it agreed to wait**.
+
+If the timer expires while the guest is still spinning, the host must be able to act on the request.
+The carrier can receive another grant only after Linux switches it out and back in.
+The 5 µs limit bounds the delay Linux authorizes. Interrupt latency and the cost of returning the grant
+still affect when another thread actually runs.
+
+### What changes at the scheduling point?
+
+The trusted guest runtime, vOSTD, takes a preemption guard before trying an ordinary spin lock
+and drops it after unlocking.
+The host can use an active guard as a request for extra time.
+A virtual interrupt handler can benefit in the same way if Linux interrupts it just before it wakes a task.
+The host therefore also recognizes one active virtual interrupt dispatch as a request.
+Neither case requires a host call to ask for time.
+
+With the upstream rseq support backported to Linux 6.16, the scheduling decision in part 1 changes in one place.
+The host checks the guest's request just before it would call `preempt_schedule_irq()`.
 
 ```c
 // Replace the need_resched() block in the guest return loop.
@@ -145,56 +168,32 @@ if (need_resched()) {
 }
 ```
 
-1. **Recognize the critical section.** The trusted guest runtime, vOSTD, takes a preemption guard
-   before trying a spin lock. The host treats that guard or an active virtual interrupt dispatch
-   as a hint that the guest has work to finish.
-2. **Defer one reschedule.** If Linux would grant an equivalent user thread an extension,
-   the host can consume the pending request and arm its timer.
-   The loop rechecks host work, then resumes the guest if nothing else intervenes.
-3. **Give the CPU back.** When the last guard drops or the selected interrupt dispatch ends,
-   vOSTD checks for a matching grant. Only then does it call the host to reconsider scheduling.
-   If the guest never calls back, the timer requests scheduling.
+If Linux declines, the carrier reaches the same scheduling point as before.
+If Linux grants the request, it clears the pending reschedule flag and arms the host timer.
+The loop rechecks host work before the guest resumes.
+At the end of the selected region, vOSTD checks for a grant locally and calls the host only if it has one.
 
-The host uses Linux's [rseq duration](https://github.com/torvalds/linux/blob/v7.1/kernel/rseq.c#L565-L575),
-**5 µs by default**, measured from the grant.
-The same rule covers both lock holders in our example.
-
-| After Linux grants 5 µs | What happens to the waiter? | When does Linux reconsider scheduling? |
-|---|---|---|
-| The holder unlocks and drops its last guard after 2 µs. | It can compete for the lock as soon as it is released. | vOSTD returns the grant then, with 3 µs unused. |
-| The holder loops forever. | It keeps waiting for the lock. | The host timer requests scheduling at expiry, even with virtual interrupts masked. |
-
-These times illustrate the protocol. Interrupt and handback costs still affect when another thread actually runs.
-The host limits a carrier to one grant until it has switched out and back in.
-Even if the guard stays active, the carrier cannot renew its grant at expiry.
-
-A guard is an imperfect hint. A waiter can hold one too, so Linux may give extra time
-to a waiter even when only the holder can make progress.
-Without a pending reschedule, Linux arms no extension timer.
-An ordinary unlock needs only a local grant check.
+This choice keeps host calls off the ordinary unlock path, but the guard is an imperfect hint.
+A waiter can hold one too. Linux could spend the entire grant on a vCPU that cannot release the lock.
 
 ### Why use a deadline instead of one more turn?
 
 [eCS (USENIX ATC 2018)](https://www.usenix.org/conference/atc18/presentation/kashyap)
 lets a vCPU in a critical section continue once at a scheduling boundary.
-One extra turn sounds small, but how long is a turn?
+That limits how often the host postpones a switch. How long the guest can run depends on the next scheduling opportunity.
 At 250 Hz, periodic ticks are 4 ms apart. Some CPUs run without periodic ticks.
-The rseq deadline gives Linux the same limit at every tick rate,
-and the holder can give time back as soon as it finishes.
+The rseq deadline gives Linux the same time limit at every tick rate.
 
 ## What should we adopt?
 
-We propose making the return check mandatory and keeping extensions optional.
-Both decisions belong to Linux. The guest can identify a critical section, but it cannot veto a switch.
+**Make the guest return check mandatory. Keep the extra time optional.**
+The first decision lets another sandbox run even when the guest loops forever.
+The second can help a waiting vCPU at the expense of that other sandbox.
 
-The open question is how much the second sandbox pays.
-Linux still charges the carrier for all the time it runs.
+Linux charges the carrier for all the time it runs.
 Even so, on ordinary Linux kernels a grant can briefly delay a real-time wakeup or enforcement of a CPU quota.
-We do not yet know how often the waiter benefits enough to justify that delay.
-
-Before enabling extensions by default, measure both sides of the original example together.
-**How often does the waiter get the lock sooner, and how much longer does the other sandbox wait to run?**
-Linux retains control even if we leave extensions off.
+Before enabling extensions by default, we need to measure both outcomes on the same workload.
+**How much sooner does the waiter acquire the lock, and how much longer does the other sandbox wait to run?**
 
 ## Further details
 
@@ -258,7 +257,7 @@ A grant stays with its original region. Nesting cannot transfer the grant or mov
 
 **When may Linux grant the request?**
 
-The host considers a request only at the scheduling check in part 1.
+The host considers a request only at the [guest return scheduling point](#where-the-interrupt-return-path-changes).
 With no pending reschedule, it starts no extension timer.
 With a reschedule, the host applies the [Linux return-work test](https://github.com/torvalds/linux/blob/v7.1/kernel/entry/common.c#L20-L55).
 Any other work that would block a native grant also blocks a carrier grant.
@@ -295,11 +294,10 @@ Linux may select the same carrier again.
 The deadline bounds the authorized delay per grant.
 Interrupt latency can delay the actual switch, and several carriers can receive grants concurrently.
 
-The carrier is running kernel code, so it cannot use a user thread's rseq registration.
-For Linux 6.16, backport the upstream scheduling support and reuse its eligibility, duration and timer logic.
-Use the upstream default if the backport lacks a configurable duration.
-Add no Kernelet user-space control.
-If the host cannot enforce the policy, disable extensions and keep part 1.
+**Linux integration.** The carrier runs kernel code, so Linux cannot use a user thread's rseq registration.
+The proposed Linux 6.16 backport would supply the eligibility rules, duration and timer logic.
+If the backport lacks a configurable duration, use the upstream default.
+Kernelet adds no user-space control. A host that cannot enforce the policy must decline all grants.
 
 The host must [consume the reschedule request](https://github.com/torvalds/linux/blob/v7.1/include/linux/rseq_entry.h#L128-L226)
 with local interrupts disabled while updating both the task flag and the CPU's preemption state.
@@ -307,7 +305,7 @@ A concurrent remote request can coalesce with that request.
 The [host timer](https://github.com/torvalds/linux/blob/v7.1/kernel/rseq.c#L577-L629) covers this race.
 Arm it before resuming the guest. If arming fails or the deadline has passed, restore the request immediately.
 
-Image ABI 10 lacks the grant indication and return service.
+**Host and guest interface.** Image ABI 10 lacks the grant indication and return service.
 The [Endovisor specification](../../endovisor/README.md) would need to define both before enabling extensions.
 
 - The host records the carrier, CPU, region, grant identifier and absolute deadline.
