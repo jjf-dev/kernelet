@@ -916,7 +916,8 @@ static void klet_regs_snapshot(struct klet_carrier *c, struct pt_regs *regs)
 {
 	struct klet_user_ctx *x = c->ctx;
 
-	klet_save_guest_tls(c, NULL);
+	if (!READ_ONCE(c->tls_deferred))
+		klet_save_guest_tls(c, NULL);
 	x->gp_regs = &x->general;
 	memcpy(&x->general, regs, sizeof(x->general));
 	x->rip = regs->ip;
@@ -1308,6 +1309,32 @@ static noinline void klet_restore_captured_tls(struct klet_carrier *c)
 	preempt_enable();
 }
 
+// Both entry paths require FSGSBASE and a guest that imports live TLS.
+// The carrier only installs klet_on_syscall with these prerequisites.
+static __always_inline bool klet_can_defer_tls(struct klet_carrier *c,
+					       struct pt_regs *regs)
+{
+	u16 fs, gs;
+
+	if (unlikely(c->state != KLET_USER || !c->ctx || !c->user_live ||
+		     regs->cs != __USER_CS || in_compat_syscall() ||
+		     !c->pnotifier_on || !c->guest_tls_installed ||
+		     current->ptrace || c->host_tls.fsindex ||
+		     c->host_tls.gsindex))
+		return false;
+	savesegment(fs, fs);
+	savesegment(gs, gs);
+	return !fs && !gs;
+}
+
+static __always_inline void klet_defer_tls(struct klet_carrier *c)
+{
+	// Publish an empty capture slot before arming the switch-out notifier.
+	WRITE_ONCE(c->tls_captured, false);
+	WRITE_ONCE(c->tls_deferred, true);
+	WRITE_ONCE(c->vrec.tls_live, 1);
+}
+
 // Only take this path when the user and host selectors are null.
 // A guest task switch materializes TLS through the ordinary CpuSync hooks.
 static __always_inline bool klet_begin_syscall(struct klet_carrier *c,
@@ -1331,11 +1358,7 @@ static __always_inline bool klet_begin_syscall(struct klet_carrier *c,
 	if (unlikely(fs || gs))
 		return false;
 
-	// The host saves FS and GS when switching this Linux task.
-	// Publish the empty capture slot before arming the switch-out notifier.
-	WRITE_ONCE(c->tls_captured, false);
-	WRITE_ONCE(c->tls_deferred, true);
-	WRITE_ONCE(c->vrec.tls_live, 1);
+	klet_defer_tls(c);
 	klet_regs_to_ctx(x, regs);
 	c->user_live = false;
 	regs->orig_ax = -1;
@@ -1532,6 +1555,12 @@ static void klet_on_resume(struct pt_regs *regs)
 			 * faulting instruction, not at its last system call's return.
 			 */
 			if (c->state == KLET_USER && c->ctx && c->user_live) {
+				// Keep a full register snapshot for exceptions. Only
+				// the TLS bases can stay live through the fault.
+				if (c->exc_trap == X86_TRAP_PF &&
+				    c->hooks.on_syscall == klet_on_syscall &&
+				    klet_can_defer_tls(c, regs))
+					klet_defer_tls(c);
 				klet_regs_snapshot(c, regs);
 				c->user_live = false;
 			}
@@ -1583,7 +1612,10 @@ static void klet_on_resume(struct pt_regs *regs)
 		 */
 		if (!klet_adopt_user_space_or_die(c))
 			return;
-		klet_install_user_context(c, regs, NULL);
+		if (READ_ONCE(c->tls_deferred))
+			klet_finish_user_regs(c, regs, c->ctx);
+		else
+			klet_install_user_context(c, regs, NULL);
 		return;
 	}
 }
