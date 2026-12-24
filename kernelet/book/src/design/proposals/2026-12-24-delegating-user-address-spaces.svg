@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="796" viewBox="0 0 960 796" role="img" aria-labelledby="title desc">
   <title id="title">One delegated address space, two lookups of the same address</title>
-  <desc id="desc">Linux keeps the VMA tree and the user entries of the software page table root empty. Both page table roots share the kernel tables. The CPU reaches user frames through the hardware page table root. Asterinas manages user ranges and permissions in Vmar. vOSTD maintains the user page tables.</desc>
+  <desc id="desc">Linux keeps the VMA tree empty. The software page table root at mm-&gt;pgd has no user mappings. The hardware page table root at mm-&gt;context.delegated_root supplies the physical address for CR3. Both page table roots share the kernel tables. The CPU reaches user frames through the hardware page table root. Asterinas manages user ranges and permissions in Vmar. vOSTD maintains the user page tables.</desc>
   <defs>
     <style>
       text { font: 20px "DejaVu Sans", sans-serif; fill: #1b344c }
@@ -28,13 +28,14 @@
   </defs>
   <rect width="960" height="796" rx="14" fill="#f4f8fc"/>
   <g text-anchor="middle">
-    <rect x="24" y="22" width="912" height="82" rx="10" class="card"/>
-    <text x="480" y="54" class="heading">One Linux mm · no user VMAs</text>
-    <text x="480" y="84" class="muted">Linux manages kernel mappings, loads CR3 and invalidates cached translations.</text>
-    <text x="210" y="147" class="heading blue">Linux software walk</text>
-    <text x="750" y="147" class="heading blue">Carrier’s hardware walk</text>
-    <text x="210" y="177" class="mono">mm-&gt;pgd</text>
-    <text x="750" y="177" class="mono">CR3</text>
+    <rect x="24" y="22" width="912" height="89" rx="10" class="card"/>
+    <text x="480" y="55" class="heading">One Linux mm · no user VMAs</text>
+    <text x="210" y="91" class="mono blue">mm-&gt;pgd</text>
+    <text x="750" y="91" class="mono blue">mm-&gt;context.delegated_root</text>
+    <text x="210" y="146" class="heading blue">Linux software walk</text>
+    <text x="750" y="146" class="heading blue">Carrier’s hardware walk</text>
+    <text x="210" y="176" class="small muted">Uses the kernel virtual address</text>
+    <text x="750" y="176" class="small muted">Uses the physical address in CR3</text>
     <path d="M210 188V221" class="lookup"/>
     <path d="M750 188V221" class="lookup"/>
     <g>

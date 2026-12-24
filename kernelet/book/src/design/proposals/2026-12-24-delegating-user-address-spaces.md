@@ -101,9 +101,9 @@ Retaining the Linux VMA would require us to identify every operation that relies
 
 An empty VMA tree would normally leave the entire user range available for new Linux mappings. Here the kernelet owns that range, including the gaps between guest mappings. Linux therefore marks the mm as delegated before making it available to other tasks and rejects any attempt to add a user VMA.
 
-![Linux sees no user VMAs or user page table entries. The CPU reaches user frames through the hardware page table root. Asterinas manages user ranges and vOSTD edits the user page tables.](2026-12-24-delegating-user-address-spaces.svg)
+![A delegated mm stores the software page table root in mm->pgd and the hardware page table root in mm->context.delegated_root. Linux software walks find no user mappings. The CPU uses CR3 to reach the guest's user frames.](2026-12-24-delegating-user-address-spaces.svg)
 
-The blue arrows show how Linux and the CPU look up a user address. The green arrows show how Asterinas uses vOSTD to manage the user page tables.
+**Both pointers belong to the same `mm_struct`.** Linux software walks still start at `mm->pgd`. The prototype adds a `void *delegated_root` field to the [x86 address space context](https://github.com/torvalds/linux/blob/v6.16/arch/x86/include/asm/mmu.h#L22-L84) (`mm_context_t`). **`mm->context.delegated_root` holds the kernel virtual address of the hardware page table root.** Linux uses its physical address when building CR3.
 
 ### Ownership of user ranges and page table entries
 
@@ -117,11 +117,37 @@ The blue arrows show how Linux and the CPU look up a user address. The green arr
 
 ### Reusing Linux’s address space switching and TLB management
 
-**Creation.** Linux allocates both page table roots for the delegated mm. The [endovisor](../../endovisor/README.md) publishes the physical address of the hardware page table root and the space's generation in the [space record](../the-kernelet-abi.md#the-three-tables). Linux must prevent a native `fork` or `clone` from inheriting this binding.
+**Creation.** Before publishing a delegated mm, the prototype calls `_pgd_alloc(mm)` to allocate an extra page and stores the pointer in `mm->context.delegated_root`. An ordinary mm leaves this field null. For vOSTD, the [endovisor](../../endovisor/README.md) must change the [space record](../the-kernelet-abi.md#the-three-tables) field `root_paddr` from `__pa(mm->pgd)` to `__pa(mm->context.delegated_root)` for a delegated mm. Linux must prevent a native `fork` or `clone` from inheriting the binding.
 
-**Activation.** The guest [selects an address space](../tenant-memory-on-linux-page-tables.md#the-address-space-switch). The carrier adopts it just before returning to user mode. When the mm changes, Linux loads the selected mm's hardware page table root into CR3. Linux uses the same physical address to reconstruct or check CR3.
+**Switching from one process to another.** The carrier adopts the [selected address space](../tenant-memory-on-linux-page-tables.md#the-address-space-switch) just before returning to user mode. Both `kernelet_switch_mm()` and a Linux context switch reach [`switch_mm_irqs_off()`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L782-L795). On x86-64, `prev` is the mm currently loaded on this CPU and `next` is the target mm.
 
-Each delegated mm keeps one hardware page table root throughout its lifetime. Linux [can skip a reload](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L840-L945) when the mm stays the same. Changing the hardware page table root of a live mm could leave a CPU using the previous one.
+If `prev == next`, Linux [can skip the CR3 write](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L840-L900). This works because the hardware page table root stays fixed for the lifetime of the mm. Otherwise, Linux chooses an address space identifier and decides whether cached translations need flushing. **Both branches use `mm_hw_pgd(next)` to select the hardware page table root.** The helper falls back to `next->pgd` for an ordinary mm.
+
+*Linux 6.16 prototype helper in `arch/x86/mm/tlb.c`.*
+
+```c
+static inline pgd_t *mm_hw_pgd(struct mm_struct *mm)
+{
+    return mm->context.delegated_root ?: mm->pgd;
+}
+```
+
+*Changes to the two [CR3 loads in `switch_mm_irqs_off()`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L924-L945). Unrelated lines omitted.*
+
+```diff
+ if (ns.need_flush) {
+     ...
+-    load_new_mm_cr3(next->pgd, ns.asid, new_lam, true);
++    load_new_mm_cr3(mm_hw_pgd(next), ns.asid, new_lam, true);
+     ...
+ } else {
+-    load_new_mm_cr3(next->pgd, ns.asid, new_lam, false);
++    load_new_mm_cr3(mm_hw_pgd(next), ns.asid, new_lam, false);
+     ...
+ }
+```
+
+[Both branches write CR3](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L564-L582). Linux [builds the CR3 value](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L160-L183) from the physical address and the address space settings. Passing `false` preserves cached translations for the selected address space. After writing CR3, Linux records `next` in the CPU's `loaded_mm`. The prototype also uses `mm_hw_pgd()` wherever this code reconstructs or checks CR3.
 
 **Invalidation.** Linux still tracks which CPUs have used the target mm and which translations they must discard. A backend that identifies the target by [the physical address of `mm->pgd`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/hyperv/mmu.c#L81-L90) must use the hardware page table root's physical address or decline delegation.
 
