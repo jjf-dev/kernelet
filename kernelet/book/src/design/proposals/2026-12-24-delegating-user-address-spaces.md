@@ -80,7 +80,7 @@ The [current unmap service](../tenant-memory-on-linux-page-tables.md#the-four-ed
 
 Retaining the Linux VMA would require us to identify every operation that relies on it to manage a live mapping and either redirect that operation or reject it. **Removing the VMA alone leaves us auditing readers that bypass it. Separating the page table roots alone leaves us auditing operations that rely on it.**
 
-## 4. An mm that looks empty to Linux’s memory manager
+## 4. Our method: An mm that looks empty to Linux’s memory manager
 
 **The proposal combines NO VMA with separate page table roots.** Linux's generic memory manager sees an mm with no user space. Both the VMA tree and the user half of the software page table root stay empty. Linux still uses the mm to select the hardware page table root and track which CPUs must discard cached translations. The kernelet owns the entire user range, including its gaps.
 
