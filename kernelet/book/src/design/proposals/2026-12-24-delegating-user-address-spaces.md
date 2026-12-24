@@ -33,7 +33,7 @@ Letting vOSTD install the page directly would eliminate the second lookup. It wo
 
 </div>
 
-## 2. Removing the Linux VMA
+## 2. A prior approach: Removing the Linux VMA
 
 Under **NO VMA**, the endovisor creates the mm without a Linux VMA and Linux routes user faults directly to the guest. Asterinas checks its own range tree, and vOSTD edits the user mappings in the page table shared by Linux and the CPU.
 
