@@ -1,0 +1,44 @@
+kernelet: allow a carrier to report a user fault after VMA access checks
+
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -17,3 +17,4 @@
+ struct pt_regs;
++struct vm_area_struct;
+ 
+ #define KERNELET_RESCHED_MASK (_TIF_NEED_RESCHED | _TIF_NEED_RESCHED_LAZY)
+@@ -54,3 +55,8 @@
+ 	void (*on_resume)(struct pt_regs *regs);
+ 
++	// Called with the VMA read lock held, only for user faults.
++	// A true result requests normal resume processing after unlock.
++	bool (*on_user_fault)(struct vm_area_struct *vma, unsigned long address,
++			      unsigned long error_code);
++
+ 	/* IRQs off, after hardirq exit. May redirect the saved IP.
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -7,2 +7,4 @@
+ #include <linux/sched.h>		/* test_thread_flag(), ...	*/
++#include <linux/kernelet.h>
++#include <linux/memcontrol.h>
+ #include <linux/sched/task_stack.h>	/* task_stack_*(), ...		*/
+@@ -1334,4 +1336,18 @@
+ 		return;
+ 	}
++#ifdef CONFIG_KERNELET
++	if (unlikely(current->carrier_hooks) &&
++	    current->carrier_hooks->on_user_fault &&
++	    current->carrier_hooks->on_user_fault(vma, address, error_code)) {
++		// Like mm_account_fault() for a successful first minor fault.
++		count_vm_event(PGFAULT);
++		count_memcg_event_mm(mm, PGFAULT);
++		current->min_flt++;
++		perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS_MIN, 1, regs, address);
++		vma_end_read(vma);
++		count_vm_vma_lock_event(VMA_LOCK_SUCCESS);
++		return;
++	}
++#endif
+ 	fault = handle_mm_fault(vma, address, flags | FAULT_FLAG_VMA_LOCK, regs);
+ 	if (!(fault & (VM_FAULT_RETRY | VM_FAULT_COMPLETED)))

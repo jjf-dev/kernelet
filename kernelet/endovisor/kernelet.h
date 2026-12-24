@@ -898,6 +898,8 @@ extern bool klet_test_hooks;
 extern unsigned int klet_test_sleep_ms;
 
 /* space.c: tenant memory, a VmSpace as a Linux address space */
+bool klet_on_user_fault(struct vm_area_struct *vma, unsigned long address,
+			unsigned long error_code);
 int klet_space_fs_init(void);
 void klet_space_fs_exit(void);
 int klet_spaces_init(struct klet_inst *inst);

@@ -11,3 +11,4 @@ kernelet/0004-carrier-slice.patch
 kernelet/0005-carrier-only-entry.patch
 kernelet/0006-flat-syscall.patch
 kernelet/0007-collect-zapped-pages.patch
+kernelet/0008-carrier-user-fault.patch

@@ -49,6 +49,7 @@
 #include <linux/wait_bit.h>
 
 #include <asm/pgtable.h>
+#include <asm/trap_pf.h>
 #include <asm/tlbflush.h>
 #include <asm/trapnr.h>
 
@@ -117,6 +118,17 @@ static void klet_space_put(struct klet_space *sp)
  * page fault. Nothing is inserted; the kernel proper's handler maps, which
  * inserts, and the instruction is retried with no second fault.
  */
+static void klet_queue_user_fault(struct klet_carrier *c, unsigned long address,
+				  unsigned long error_code)
+{
+	c->exc_trap = X86_TRAP_PF;
+	c->exc_addr = address & PAGE_MASK;
+	c->exc_error = error_code;
+	c->exc_pending = true;
+	set_thread_flag(TIF_NOTIFY_RESUME);
+	KSTAT_INC(c->inst, reported);
+}
+
 static vm_fault_t klet_space_report(struct vm_fault *vmf, bool mkwrite)
 {
 	struct vm_area_struct *vma = vmf->vma;
@@ -150,13 +162,9 @@ static vm_fault_t klet_space_report(struct vm_fault *vmf, bool mkwrite)
 		return VM_FAULT_SIGBUS;
 	}
 
-	c->exc_trap = X86_TRAP_PF;
-	c->exc_addr = vmf->address;
-	c->exc_error = (mkwrite ? 1 : 0) | (write ? 2 : 0) | 4 |
-		       (exec ? 16 : 0);
-	c->exc_pending = true;
-	set_thread_flag(TIF_NOTIFY_RESUME);
-	KSTAT_INC(inst, reported);
+	klet_queue_user_fault(c, vmf->address,
+			      (mkwrite ? 1 : 0) | (write ? 2 : 0) | 4 |
+				      (exec ? 16 : 0));
 	return VM_FAULT_NOPAGE;
 }
 
@@ -180,6 +188,51 @@ static const struct vm_operations_struct klet_space_vm_ops = {
 	.pfn_mkwrite = klet_space_pfn_mkwrite,
 	/* deliberately no .map_pages and no .access */
 };
+
+// The x86 fault path has checked access and holds a read lock on this
+// VMA. Report the event only. The normal resume loop enters the guest
+// after Linux drops the VMA lock, including for COW write faults.
+bool klet_on_user_fault(struct vm_area_struct *vma, unsigned long address,
+			unsigned long error_code)
+{
+	struct klet_carrier *c = klet_current_carrier();
+	struct klet_inst *inst = c->inst;
+	struct klet_space *sp;
+
+	if (unlikely(vma->vm_ops != &klet_space_vm_ops || !vma->vm_file ||
+		     !(vma->vm_flags & VM_PFNMAP) ||
+		     vma->vm_mm != current->mm || c->state != KLET_USER ||
+		     !c->user_live || !c->ctx || c->exc_pending ||
+		     READ_ONCE(inst->dying)))
+		return false;
+
+	// Preserve the generic path for special faults and protection
+	// failures other than a write to a read-only user page.
+	if (unlikely(!(error_code & X86_PF_USER) ||
+		     (error_code & ~(X86_PF_USER | X86_PF_PROT | X86_PF_WRITE |
+				     X86_PF_INSTR)) ||
+		     ((error_code & X86_PF_PROT) &&
+		      !(error_code & X86_PF_WRITE))))
+		return false;
+
+	sp = klet_space_get(inst, READ_ONCE(c->vrec.space));
+	if (unlikely(!sp))
+		return false;
+	if (unlikely(sp->mm != vma->vm_mm || sp->file != vma->vm_file ||
+		     vma->vm_file->private_data != sp ||
+		     vma->vm_start != sp->start || vma->vm_end != sp->end)) {
+		klet_space_put(sp);
+		return false;
+	}
+
+	if (error_code & X86_PF_PROT)
+		KSTAT_INC(inst, mkwrites);
+	else
+		KSTAT_INC(inst, faults);
+	klet_queue_user_fault(c, address, error_code);
+	klet_space_put(sp);
+	return true;
+}
 
 static int klet_space_mmap(struct file *file, struct vm_area_struct *vma)
 {

@@ -1591,6 +1591,7 @@ static void klet_on_resume(struct pt_regs *regs)
 const struct carrier_event_hooks klet_carrier_hooks = {
 	.on_syscall = klet_on_syscall_slow,
 	.on_resume = klet_on_resume,
+	.on_user_fault = klet_on_user_fault,
 	.on_kernel_return = klet_on_kernel_return,
 };
 
