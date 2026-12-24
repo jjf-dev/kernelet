@@ -43,7 +43,22 @@ This removes both Linux VMA lookups from the first write. After the write succee
 
 <div class="background">
 
-**Linux: software page-table walks.** A typical Linux software walk starts at `mm->pgd` and reads the entry selected by the address at each level. It follows each link until it finds a mapping or an absent entry. On x86-64, the CPU starts its hardware walk at the page table root selected by CR3. In the four-level configuration used here, Linux page-table isolation is disabled and both walks currently start at the same page table root.
+**Linux: the address space descriptor.** Linux stores the VMA tree and the page table root in separate fields of the same `mm_struct`.
+
+*Selected fields from [Linux 6.16's `struct mm_struct`](https://github.com/torvalds/linux/blob/v6.16/include/linux/mm_types.h#L933-L1216). Unrelated fields and layout details are omitted.*
+
+```c
+struct mm_struct {
+    atomic_t mm_count;           // References to the descriptor itself
+    struct maple_tree mm_mt;     // VMAs indexed by virtual address
+    pgd_t *pgd;                  // Page table root for Linux software walks
+    atomic_t mm_users;           // References to the user address space
+    mm_context_t context;        // Architecture-specific address space state
+    unsigned long cpu_bitmap[];  // CPUs tracked for translation invalidation
+};
+```
+
+A VMA lookup searches `mm->mm_mt`. A software page-table walk can start directly at `mm->pgd` and follow the entries for a user address without consulting the VMA tree. On x86-64, the CPU starts at the page table root selected by CR3. In the four-level configuration used here, Linux page-table isolation is disabled, so both walks currently start at the same page table root.
 
 </div>
 
