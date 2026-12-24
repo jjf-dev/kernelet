@@ -20,12 +20,15 @@ Asterinas decides which user addresses a process may access, but Linux owns the 
 2. **Let vOSTD update user page tables that Linux can still walk.** Direct updates eliminate those per-page calls. But vOSTD must coordinate each update with concurrent Linux readers and delay freeing a table until all readers have finished with it.
 3. **Switch page tables on every system call.** Linux could use its own page table without guest user mappings for both software and hardware walks in kernel mode, then restore the guest's page table on return. This keeps ordinary Linux walks out of the guest's user tables, but even a call like `getppid()` pays for two extra switches.
 
+These choices also affect how much code vOSTD must maintain. Native OSTD can keep a mapping in a page-table entry even when the CPU cannot read it. To coexist with Linux's interpretation of those entries, vOSTD currently tracks [unreadable mappings](../what-vostd-adds-on-top.md#a-page-without-read-permission) in a separate tree.
+
 ### Design goals
 
-1. **Give the guest sole responsibility for user mappings.** Asterinas manages ranges, permissions and fault policy. vOSTD manages the user page tables. This division should eliminate duplicate work. A clear ownership boundary between Linux and the guest should let us verify vOSTD's updates without reasoning about concurrent Linux page-table walks.
+1. **Give the guest sole responsibility for user mappings.** Asterinas manages ranges, permissions and fault policy. vOSTD updates the user page tables and reclaims empty tables while the process runs. A clear ownership boundary should eliminate duplicate work and the need to coordinate with concurrent Linux page-table walkers.
 2. **Preserve the performance of user memory access and system calls.**
    - **Keep address translation in hardware.** Translating every user load and store in software would be prohibitively expensive. Without a second translation stage, the carrier's hardware page tables must map user addresses directly to host physical frames.
    - **Avoid extra page-table switches on entry and return.** A carrier should keep the same hardware page table root [across the user–kernel boundary](../into-user-mode-and-back.md) unless it changes address spaces. With CPU translation tags (PCID) disabled, two extra switches raised median LMbench `getppid()` latency in Kernelet from 90.95 ns to 256.65 ns (2.82×).
+3. **Reuse OSTD's user page table implementation.** Share the code that represents mappings, walks and locks page tables, and manages node lifetimes. Keep host-specific details out of those algorithms so the two implementations can evolve together.
 
 <div class="background">
 
@@ -66,7 +69,7 @@ The [fast path of `get_user_pages_fast()`](https://github.com/torvalds/linux/blo
 
 ### Concurrent readers complicate page-table reclamation
 
-Suppose vOSTD detaches a page table just after a Linux reader follows the link to it. The table must remain allocated until that reader finishes. If the reader also retains access to the data frame, the guest must delay reuse of that frame until the access ends.
+Suppose vOSTD detaches a page table just after a Linux reader follows the link to it. The table must remain allocated until that reader finishes. Keeping all tables until process exit postpones this problem at the cost of retaining every table the process ever used. If the reader also retains access to the data frame, the guest must delay reuse of that frame until the access ends.
 
 **Even for one Linux version, we must identify every path that can walk the guest's user tables.** For each path, we must show that it tolerates concurrent updates and respects both lifetimes. Telling readers to skip a delegated subtree still leaves us with the task of proving that every reader honors the rule, even on walks that cross into the subtree from an adjacent range.
 
@@ -115,6 +118,16 @@ An empty VMA tree would normally leave the entire user range available for new L
 
 **Ownership is per PML4 entry.** Linux maintains kernel entries 256–511 in both page table roots. vOSTD writes user entries 0–255 in the hardware page table root and attaches the PUDs itself. These entries span 128 TiB, subject to the [guest's address limits](../tenant-memory-on-linux-page-tables.md#creating-a-space). The extra page table root costs 4 KiB per mm. Each user mapping exists only once.
 
+### Reusing OSTD’s user page table implementation
+
+Once Linux software walks can no longer reach the user entries, vOSTD can give those entries the same meaning as native OSTD. We propose to share OSTD's page table nodes and cursors. A cursor controls access to a range while the caller queries or changes its mappings. vOSTD supplies the Linux-owned hardware page table root, translates frame addresses and asks Linux to invalidate cached translations.
+
+**One representation for all mappings.** With `PROT_NONE`, the process still owns a mapping but cannot access it. OSTD records the frame in the leaf and clears the hardware present bit. Its cursor can still find the mapping and restore access in place. Adopting this representation removes vOSTD's separate `withheld` tree.
+
+**Reclaim empty tables during execution.** A sandbox has a fixed [memory grant](https://github.com/TongmingLAIC/kernelet/blob/6fafa99b51dbdeeb0a92440b055ef91d972f22cc/kernelet/vostd/src/mm/frame/README.md). Keeping every table until process exit would let a process consume that grant by repeatedly mapping and unmapping one page in different regions.
+
+For example, one leaf table covers an aligned 2 MiB range of 512 ordinary 4 KiB pages. To unmap the entire range, vOSTD can detach the table at its parent. It can return the table to the grant allocator once Linux has invalidated stale translations and prior vOSTD readers have finished. With ordinary Linux walks stopped at the software page table root and [direct access paths](#51-how-can-we-ensure-that-linux-does-not-modify-the-guests-user-page-tables-during-delegation) excluded, **vOSTD needs no separate wait for Linux software readers**. The same rule applies when individual unmaps remove the last mapping in a table.
+
 ### Reusing Linux’s address space switching and TLB management
 
 **Creation.** Before publishing a delegated mm, the prototype calls `_pgd_alloc(mm)` to allocate an extra page and stores the pointer in `mm->context.delegated_root`. An ordinary mm leaves this field null. For vOSTD, the [endovisor](../../endovisor/README.md) must change the [space record](../the-kernelet-abi.md#the-three-tables) field `root_paddr` from `__pa(mm->pgd)` to `__pa(mm->context.delegated_root)` for a delegated mm. Linux must prevent a native `fork` or `clone` from inheriting the binding.
@@ -149,7 +162,7 @@ static inline pgd_t *mm_hw_pgd(struct mm_struct *mm)
 
 [Both branches write CR3](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L564-L582). Linux [builds the CR3 value](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L160-L183) from the physical address and the address space settings. Passing `false` preserves cached translations for the selected address space. After writing CR3, Linux records `next` in the CPU's `loaded_mm`. The prototype also uses `mm_hw_pgd()` wherever this code reconstructs or checks CR3.
 
-**Invalidation.** Linux still tracks which CPUs have used the target mm and which translations they must discard. A backend that identifies the target by [the physical address of `mm->pgd`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/hyperv/mmu.c#L81-L90) must use the hardware page table root's physical address or decline delegation.
+**Invalidation.** When vOSTD detaches a page table, the endovisor must pass `freed_tables = true` to `flush_tlb_mm_range()` for the affected mm. This covers CPUs that retain the address space after switching to a kernel thread. Linux still tracks which CPUs have used the target mm and which translations they must discard. A backend that identifies the target by [the physical address of `mm->pgd`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/hyperv/mmu.c#L81-L90) must use the hardware page table root's physical address or decline delegation.
 
 ### Routing user page faults to the guest
 
@@ -251,7 +264,21 @@ Registration and propagation both hold `pgd_lock`. A new page table root either 
 <details>
 <summary>Implementation details</summary>
 
-Linux allocates and frees both page table roots. The kernelet must ensure that every user entry points to an authorized frame, that concurrent updates are safe and that an old mapping can no longer be used when its frame is reassigned.
+### Sharing the page table code with OSTD
+
+The proposed integration has three points where vOSTD must supply host-specific behavior.
+
+- **Top-level storage.** Native [`PageTable`](https://github.com/TongmingLAIC/kernelet/blob/6fafa99b51dbdeeb0a92440b055ef91d972f22cc/ostd/src/mm/page_table/mod.rs#L325-L331) owns its top node as a [typed frame](https://github.com/TongmingLAIC/kernelet/blob/6fafa99b51dbdeeb0a92440b055ef91d972f22cc/ostd/src/mm/page_table/node/mod.rs#L60-L73). vOSTD needs a borrowed view of entries 0–255 in the hardware page table root. The space owns the bookkeeping for this view. Linux retains the page itself.
+- **Frame addresses.** vOSTD's `Paddr` identifies a page in the sandbox grant. Hardware entries must encode the corresponding host physical address. Translate in both directions at the [entry encoding and decoding boundary](https://github.com/TongmingLAIC/kernelet/blob/6fafa99b51dbdeeb0a92440b055ef91d972f22cc/ostd/src/mm/page_table/node/pte_state.rs#L35-L81), for both leaves and table links. The shared cursor continues to work with sandbox frame identities.
+- **Invalidation and reclamation.** OSTD's [unmap path](https://github.com/TongmingLAIC/kernelet/blob/6fafa99b51dbdeeb0a92440b055ef91d972f22cc/ostd/src/mm/vm_space.rs#L475-L540) hands detached frames and subtrees to its TLB flusher. vOSTD must route invalidation to Linux and cover both guest table walks and software copies before releasing references.
+
+The goal is to build both kernels from the same node and cursor source files. Before retiring vOSTD's striped range locks, we need to check that the shared locking protocol allows readers to finish even when a carrier blocks. A reclamation test should exhaust the grant, unmap a full table and then repeat the test one page at a time. In both cases the allocator must recover the table while the space remains live.
+
+### Representing an inaccessible mapping
+
+Native [x86 OSTD](https://github.com/TongmingLAIC/kernelet/blob/6fafa99b51dbdeeb0a92440b055ef91d972f22cc/ostd/src/arch/x86/mm/mod.rs#L188-L201) distinguishes an absent entry from a mapped 4 KiB page using bit 7. The hardware present bit controls whether the CPU can use the mapping. A `PROT_NONE` leaf still owns a frame reference and counts as a child when testing whether a table is empty. Software copies must check access permissions before using the frame's kernel address.
+
+Bit 7 also selects a cache type through the x86 page attribute table (PAT). [Native OSTD programs the PAT](https://github.com/TongmingLAIC/kernelet/blob/6fafa99b51dbdeeb0a92440b055ef91d972f22cc/ostd/src/arch/x86/mm/pat.rs#L8-L25) itself. Linux controls it on a carrier. For the proposed write-back mappings, the [Linux 6.16 layouts](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/pat/memtype.c#L275-L346) assign write-back to both indices 0 and 4. vOSTD must check the host layout before reusing the encoding. If the layout differs, the x86 adapter must use a compatible validity marker or decline delegation.
 
 ### Accessing the shared hardware page table root from Rust
 
@@ -263,33 +290,27 @@ The kernel proper can request mapping changes through the [cursor interface](../
 
 Today `klet_space_insert` in `endovisor/space.c` checks each frame against the sandbox's [grant](../the-kernelet-abi.md#the-grant-and-the-direct-map), the physical memory the host assigned to it. With direct edits the host loses that independent check. vOSTD must enforce two rules.
 
-- A leaf accepts only a live user frame (`UFrame`) from this grant. The mapping owns a reference even when vOSTD [withholds it from the hardware table](../what-vostd-adds-on-top.md#a-page-without-read-permission).
-- A table link names an initialized table of the right level in the same space. A bounded pool within the grant supplies these pages. They must never be exposed as user frames. Linux accounts for the two page table roots separately.
+- A leaf accepts only a live user frame (`UFrame`) from this grant. The leaf retains that reference across permission changes, including `PROT_NONE`.
+- A table link names an initialized table of the right level in the same space. The grant allocator supplies typed frames for these nodes. Their metadata prevents them from being exposed as user frames. Linux accounts for the two page table roots separately.
 
 ### Concurrent installation of the first PUD
 
-Two vCPUs mapping different pages in the same 512 GiB region can hold disjoint [range locks](../what-vostd-adds-on-top.md#the-range-lock) and still race to install the same PUD.
+Two vCPUs mapping different pages in the same 512 GiB region can race to install its first PUD. The borrowed top-level view must provide the same synchronization as a native parent node. A walk that encounters a detached node must retry from a live ancestor.
 
-*Proposed pseudocode in vOSTD. The caller holds a live space reference and has checked the entire user range.*
+*Proposed pseudocode for installing the first PUD. Removal uses the same parent lock.*
 
 ```text
 user_pud(space, address):
-    i = address >> 39
-    require i < 256
-    slot = space.hardware_page_table_root.user_entry(i)
-    entry = load_acquire(slot)
-    if present(entry):
-        return checked_pud(space, entry)
-
-    candidate = reserve_zeroed_pud(space) or fail
-    if publish_if_empty(slot, candidate):
-        return candidate
-
-    release_unpublished(candidate)
-    return checked_pud(space, load_acquire(slot))
+    require address in the validated user range
+    slot = space.hardware_page_table_root.user_entry(address >> 39)
+    with parent_lock(slot):
+        if empty(slot):
+            candidate = allocate_zeroed_table(space, PUD) or fail
+            publish_release(slot, candidate)
+        return pin_live_child(slot)
 ```
 
-`publish_if_empty` uses an atomic compare-and-exchange with release ordering. Only a fully initialized table can become visible. The losing vCPU releases its own candidate and follows the winning link with an acquire load. The caller holds its range lock while using the PUD. Detaching the PUD requires exclusive access to the entire 512 GiB range it covers.
+A lookup retains protection on the child before releasing the parent lock. Removal must exclude new publications into the detached subtree. Every path that allocates a candidate must release it if publication fails.
 
 ### Copying user data from the intended address space
 
@@ -334,13 +355,34 @@ On failure the child stays unpublished. Its mappings must be removed and any pen
 
 ### Reusing a frame after `unmap`
 
-The same two waits apply when a mapping is removed. vOSTD clears the PTE and retains its frame reference until Linux has invalidated old translations and earlier software copies have finished. The [vOSTD cursor interface](../../vostd/README.md) must keep this guarantee even if a safe caller [forgets a cursor](../../introduction/threat-model.md#what-can-vostd-assume-about-a-caller). The trusted implementation must own the pending references.
+There are two ways an unmap can release a table. Both need to work without allocating memory from an exhausted grant.
+
+1. **Remove a whole subtree.** For an aligned 2 MiB range, acquire the parent entry that covers the range and exclude writers below it. OSTD's [`take_next()`](https://github.com/TongmingLAIC/kernelet/blob/6fafa99b51dbdeeb0a92440b055ef91d972f22cc/ostd/src/mm/page_table/cursor/mod.rs#L515-L524) can return a detached subtree as a `StrayPageTable` when the cursor controls that entry. A cursor locked only at the leaf level must first reacquire the range at the parent level and revalidate it.
+2. **Remove the last leaf.** After an individual unmap, check the child count. If it reaches zero, reacquire the parent and child in lock order. Verify that the parent still points to that child and that the child is still empty before detaching it. Repeat for empty ancestors up to the user entry in the hardware page table root. This requires an explicit check even when the original range covered only one page.
+
+*Proposed pseudocode for the complete 2 MiB range. The detached table retains the references to its data frames.*
+
+```text
+unmap_leaf_table(space, range):
+    pending = space.reserve_preallocated_record(range)
+    with exclusive_access_to_parent_and_subtree(space, range):
+        detached = unlink_and_mark_detached(space, range)
+        pending.retain(detached)
+
+    linux.invalidate_and_wait(space.mm, range, freed_tables=true)
+    vostd.wait_for_prior_table_walks_and_copies()
+    pending.release_mapping_references_and_table()
+```
+
+The pending record blocks conflicting reuse while the waits run. Both waits run outside locks needed by readers. The whole subtree can share one invalidation request and one guest grace period. Releasing the individual mapping references still requires visiting the leaves. A data frame shared with another process remains live.
+
+The trusted implementation owns the pending references even if a safe caller [forgets a cursor](../../introduction/threat-model.md#what-can-vostd-assume-about-a-caller). An ordinary leaf removal that leaves the table in place still requires invalidating the old translation and draining prior copies before its frame can be reused.
 
 ### Normal retirement and forced termination
 
 On normal retirement, vOSTD blocks new users, drains outstanding accesses and clears the user entries in the hardware page table root. Linux invalidates the entire mm with `freed_tables` set. Once old translations and readers are gone, vOSTD can release the lower tables and data references.
 
-On [forced termination](../stopping-a-kernelet.md#eviction), a vCPU can still publish a PUD without making a host call. The endovisor must stop all carriers and prevent reentry before taking over the user entries in the hardware page table root. It then detaches the trees, invalidates old translations and drains host accesses. It can reclaim the entire grant from its own records, including pages never linked into a table.
+On [forced termination](../stopping-a-kernelet.md#eviction), a vCPU can still publish a PUD without making a host call. The endovisor must stop all carriers and prevent reentry before taking over the user entries in the hardware page table root. It then detaches the trees, invalidates old translations and drains host accesses. It can reclaim the entire grant from its own records, including unpublished pages and detached tables awaiting reclamation.
 
 **Both page table roots can outlive the user tree.** A Linux kernel thread can [keep a borrowed mm](https://docs.kernel.org/6.16/mm/active_mm.html) after the last user has gone. Linux keeps kernel mappings valid in both page table roots until the final mm reference is dropped. At that point `pgd_dtor()` removes the hardware page table root from `pgd_list` before Linux frees it alongside the software page table root.
 
