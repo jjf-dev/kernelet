@@ -14,11 +14,11 @@ Asterinas decides which user addresses a process may access, but Linux owns the 
 
 </div>
 
-### Challenges
+### Why these three approaches fall short
 
-1. **Redundant work on every page.** Asterinas tracks individual mappings and permissions in `Vmar`. To map a page or change its permissions, vOSTD must still [call the endovisor](../tenant-memory-on-linux-page-tables.md#the-four-edits), which takes Linux's address space lock and looks up [the same VMA covering the entire user range](../tenant-memory-on-linux-page-tables.md#creating-a-space).
-2. **Concurrent page table access.** Letting vOSTD edit the user page tables directly would eliminate those calls. If Linux can still walk the tables, vOSTD must coordinate updates with Linux readers and wait for them to finish before freeing a table.
-3. **System call overhead.** If isolating the guest's user page tables requires a page table switch on entry and another on return, even system calls that never change a mapping pay for both switches.
+1. **Let Linux update the user page tables.** This is how Kernelet works today. Asterinas already tracks each mapping and its permissions in `Vmar`, yet vOSTD must [call the endovisor](../tenant-memory-on-linux-page-tables.md#the-four-edits) for each page it maps or protects. Each call takes Linux's address space lock and looks up [the same VMA covering the entire user range](../tenant-memory-on-linux-page-tables.md#creating-a-space).
+2. **Let vOSTD update user page tables that Linux can still walk.** Direct updates eliminate those per-page calls. But vOSTD must coordinate each update with concurrent Linux readers and delay freeing a table until all readers have finished with it.
+3. **Switch page tables on every system call.** Linux could use its own page table without guest user mappings for both software and hardware walks in kernel mode, then restore the guest's page table on return. This keeps ordinary Linux walks out of the guest's user tables, but even a call like `getppid()` pays for two extra switches.
 
 ### Design goals
 
