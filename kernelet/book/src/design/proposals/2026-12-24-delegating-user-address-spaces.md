@@ -6,7 +6,7 @@
 
 ## 1. Motivation
 
-Asterinas decides which user addresses a process may access, but Linux owns the page tables that enforce those decisions. Today vOSTD must [call the endovisor](../tenant-memory-on-linux-page-tables.md#the-four-edits) once per page to install mappings or change permissions.
+Asterinas decides which user addresses a process may access, but Linux owns the page tables that enforce those decisions.
 
 <div class="background">
 
@@ -14,9 +14,11 @@ Asterinas decides which user addresses a process may access, but Linux owns the 
 
 </div>
 
-Asterinas records each mapping and its permissions in its own range tree (`Vmar`). Linux has [one VMA covering the entire user range](../tenant-memory-on-linux-page-tables.md#creating-a-space), including the gaps between mappings. The endovisor takes Linux's address space lock and looks up that same VMA for each page it maps or protects. **The cost grows with the number of pages, even though the Linux VMA says nothing about individual guest mappings.**
+### Challenges
 
-Letting vOSTD edit user page tables directly would avoid these calls. But as long as Linux can walk those tables, vOSTD must coordinate updates and reclamation with Linux readers. A design that requires extra page table switches on entry and return would slow down even system calls that never change a mapping.
+1. **Redundant work on every page.** Asterinas tracks individual mappings and permissions in `Vmar`. To map a page or change its permissions, vOSTD must still [call the endovisor](../tenant-memory-on-linux-page-tables.md#the-four-edits), which takes Linux's address space lock and looks up [the same VMA covering the entire user range](../tenant-memory-on-linux-page-tables.md#creating-a-space).
+2. **Concurrent page table access.** Letting vOSTD edit the user page tables directly would eliminate those calls. If Linux can still walk the tables, vOSTD must coordinate updates with Linux readers and wait for them to finish before freeing a table.
+3. **System call overhead.** If isolating the guest's user page tables requires a page table switch on entry and another on return, even system calls that never change a mapping pay for both switches.
 
 ### Design goals
 
