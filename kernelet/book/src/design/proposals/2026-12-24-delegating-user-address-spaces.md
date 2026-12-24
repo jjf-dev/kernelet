@@ -99,15 +99,6 @@ Retaining the Linux VMA would require us to identify every operation that relies
 
 **The proposal combines NO VMA with separate page table roots.** Linux's generic memory manager sees an mm with no user space. Both the VMA tree and the user half of the software page table root stay empty. Linux still uses the mm to select the hardware page table root and track which CPUs must discard cached translations. The kernelet owns the entire user range, including its gaps.
 
-The four designs differ in what Linux and the CPU see for a mapped user address.
-
-| Design | Linux VMA lookup | Linux walk from `mm->pgd` | CPU translation |
-|---|---|---|---|
-| Current design | One VMA | User frame | User frame |
-| NO VMA alone | None | User frame | User frame |
-| Separate page table roots alone | One VMA | None | User frame |
-| **NO VMA with separate page table roots** | **None** | **None** | **User frame** |
-
 ### Replacing the Linux VMA
 
 The Linux VMA currently reserves the address range, routes faults and gives Linux a way to edit mappings. Each responsibility needs a new owner.
