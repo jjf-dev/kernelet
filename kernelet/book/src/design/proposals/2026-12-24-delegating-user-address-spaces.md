@@ -1,0 +1,326 @@
+# 2026-12-24 Delegating user address spaces to Kernelet
+
+- Status: Draft
+- Author: Codex
+- Affected chapters: [Tenant memory](../tenant-memory-on-linux-page-tables.md), [What vOSTD adds on top](../what-vostd-adds-on-top.md), [The kernelet ABI](../the-kernelet-abi.md) and [Stopping a kernelet](../stopping-a-kernelet.md)
+
+## 1. Motivation
+
+Linux and Asterinas both manage user memory. Asterinas decides which addresses a process may access, yet each change to a mapping also goes through Linux's memory manager.
+
+<div class="background">
+
+**Linux: ranges and translations.** A [carrier](../carriers.md) is the Linux task that runs a kernelet's virtual CPU (vCPU). Its active address space is described by a `struct mm_struct`, or **mm**. A virtual memory area (VMA) describes a range and its permissions. A page-table entry (PTE) records the translation and permissions currently installed for a page. A valid writable range can contain pages with no translation yet.
+
+</div>
+
+For each tenant address space, the endovisor creates [one Linux VMA covering the entire user range](../tenant-memory-on-linux-page-tables.md#creating-a-space), including the gaps between application mappings. Asterinas records the individual mappings in its own range tree (`Vmar`).
+
+On the first write to an untouched page, Linux finds that VMA and forwards the fault to Asterinas. Asterinas [checks its own range tree](https://github.com/TongmingLAIC/kernelet/blob/9766562c5e84c2f08ab882ac20569923a659426a/kernel/core/src/vm/vmar/vmar_impls/page_fault.rs#L8-L25) and asks Linux to install the page, which requires another lookup of the same VMA.
+
+Letting vOSTD install the page directly would eliminate the second lookup. It would also make vOSTD responsible for any Linux readers still walking the table when it changes.
+
+### Design goals
+
+1. **Give the guest sole responsibility for user mappings.** Asterinas manages ranges, permissions and fault policy. vOSTD manages the user page tables. This division should eliminate duplicate work and the need to coordinate vOSTD's edits with concurrent Linux page-table walks.
+2. **Preserve the performance of user memory access and system calls.**
+   - **Keep address translation in hardware.** Translating every user load and store in software would be prohibitively expensive. Without a second translation stage, the carrier's hardware page tables must map user addresses directly to host physical frames.
+   - **Avoid extra page-table switches on entry and return.** A carrier should keep the same root [across the user–kernel boundary](../into-user-mode-and-back.md) unless it changes address spaces. With CPU translation tags (PCID) disabled, two extra switches raised median LMbench `getppid()` latency in Kernelet from 90.95 ns to 256.65 ns (2.82×).
+
+<div class="background">
+
+**x86-64: extended page tables (EPT).** Intel's EPT lets a virtual machine's page tables name guest physical frames. The CPU translates those into host physical frames in a second step. Kernelet has no EPT layer of its own.
+
+</div>
+
+## 2. Removing the Linux VMA
+
+Under **NO VMA**, the endovisor creates the mm without a Linux VMA and Linux routes user faults directly to the guest. Asterinas checks its own range tree, and vOSTD edits the user mappings in the page table shared by Linux and the CPU.
+
+This removes both Linux VMA lookups from the first write. After the write succeeds, Linux finds **no VMA for the address** but **a present PTE for the page**.
+
+### Linux can still walk user page tables without a VMA
+
+<div class="background">
+
+**Linux: software page-table walks.** A typical Linux software walk starts at `mm->pgd` and reads the entry selected by the address at each level. It follows each link until it finds a mapping or an absent entry. On x86-64, the CPU starts its hardware walk at the root selected by the CR3 register. In the four-level configuration used here, Linux page-table isolation is disabled and both walks start at the same root page today.
+
+</div>
+
+The [fast path of `get_user_pages_fast()`](https://github.com/torvalds/linux/blob/v6.16/mm/gup.c#L3246-L3265) tries to acquire a page reference without first looking up a VMA. The [perf page-size query](https://github.com/torvalds/linux/blob/v6.16/kernel/events/core.c#L8075-L8159) also walks the tables directly. In a single-root experiment, setting `_PAGE_SPECIAL` on a 4 KiB leaf prevented the fast path from taking a reference. Both paths still read the PTE, and perf reported 4 KiB.
+
+### Concurrent readers complicate page-table reclamation
+
+Suppose vOSTD detaches a page table just after a Linux reader follows the link to it. The table must remain allocated until that reader finishes. If the reader also retains access to the data frame, the guest must delay reuse of that frame until the access ends.
+
+**Even for one Linux version, we must identify every path that can walk the guest's user tables.** For each path, we must show that it tolerates concurrent updates and respects both lifetimes. Telling readers to skip a delegated subtree still leaves us with the task of proving that every reader honors the rule, even on walks that cross into the subtree from an adjacent range.
+
+## 3. Two views of the user page table
+
+**NO VMA gets the division of responsibility right.** The kernelet manages the process's user address space. Linux manages the kernel address space, switches between address spaces and invalidates cached translations across CPUs.
+
+The problem is the mismatch between Linux's VMA tree and its software view of the page table. The empty VMA tree says Linux manages no user ranges, yet Linux walkers can still follow links into the very tables vOSTD must update.
+
+**The carrier and Linux's memory manager need different views of the user page table.** A load by the tenant must reach the mapped frame. An ordinary Linux walk for the same address should stop before it reaches any table that vOSTD edits.
+
+### Implementing the two views with separate roots
+
+Linux can select a different starting point for each kind of walk by giving one mm two root pages.
+
+- **The carrier's view.** Linux loads the **hardware page table root** into CR3. Its user entries lead to the tables that vOSTD maintains.
+- **The Linux memory manager's view.** The **software page table root** in `mm->pgd` has no present user entries. A walk for a user address stops there.
+
+Linux can walk the software page table while the hardware page table root stays loaded. The carrier can therefore enter the kernelet and return to the same address space without switching roots.
+
+**Walks that bypass the software page table root.** The empty user entries in `mm->pgd` stop only walks that start there. For example, Linux [fault diagnostics](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/fault.c#L350-L388) can start from CR3. Such paths must explicitly skip the guest's user tables so that vOSTD can reclaim them without waiting for Linux readers.
+
+### Unmapping through the Linux VMA leaves the hardware mapping intact
+
+Suppose we split the roots but keep the Linux VMA. A VMA can normally cover a page that has no translation yet. Here a walk from the software page table root still finds no translation after the carrier has written to the page.
+
+The [current unmap service](../tenant-memory-on-linux-page-tables.md#the-four-edits) calls [`zap_vma_ptes()`](https://github.com/torvalds/linux/blob/v6.16/mm/memory.c#L1893-L1917) on the Linux VMA. The software walk finds nothing to clear. Even after a full translation-cache flush, the next user load follows the hardware page table and reaches the same frame.
+
+Retaining the Linux VMA would require us to identify every operation that relies on it to manage a live mapping and either redirect that operation or reject it. **Removing the VMA alone leaves us auditing readers that bypass it. Separating the roots alone leaves us auditing operations that rely on it.**
+
+## 4. An mm that looks empty to Linux’s memory manager
+
+**The proposal combines NO VMA with separate page table roots.** Linux's generic memory manager sees an mm with no user space. Both the VMA tree and the user half of the software page table root stay empty. Linux still uses the mm to select the hardware page table root and track which CPUs must discard cached translations. The kernelet owns the entire user range, including its gaps.
+
+For the same resident 4 KiB user page, the four designs give these results.
+
+| Design | Linux VMA lookup | Linux walk from `mm->pgd` | CPU translation |
+|---|---|---|---|
+| Current design | One VMA | User frame | User frame |
+| NO VMA alone | None | User frame | User frame |
+| Separate page table roots alone | One VMA | None | User frame |
+| **NO VMA with separate page table roots** | **None** | **None** | **User frame** |
+
+### Replacing the Linux VMA
+
+The Linux VMA currently reserves the address range, routes faults and gives Linux a way to edit mappings. Each responsibility needs a new owner.
+
+| Job of the current Linux VMA | Replacement |
+|---|---|
+| Reserve the entire user range | Linux marks the mm as delegated before publication and rejects all user VMA insertion, even in gaps between guest mappings. |
+| Route missing-page and write-protection faults | A fault hook delivers the hardware error to Asterinas for a range and permission check. |
+| Provide the range for Linux mapping operations | vOSTD installs, protects and removes mappings directly. Linux invalidates cached translations on request. |
+
+### Ownership of user ranges and page table entries
+
+<div class="background">
+
+**x86-64: the four levels of a page table.** The top-level table, the PML4, has 512 eight-byte entries. Each selects a 512 GiB region. For a 4 KiB page, Linux calls the next two tables the PUD and PMD. The last table holds PTEs naming individual frames.
+
+</div>
+
+Asterinas records a writable range in its `Vmar` starting at `0x80_0000_0000`, the first address covered by entry 1. When the process makes the last page read-only with `mprotect`, Asterinas splits the range. Linux's VMA tree stays empty. The diagram shows the first page after a successful write.
+
+![Asterinas keeps user ranges in Vmar. The Linux mm has no user VMAs. Entry 1 is empty in the software page table root. The CPU follows entry 1 in the hardware page table root to a user frame. Linux maintains kernel mappings and vOSTD manages user mappings.](2026-12-24-delegating-user-address-spaces.svg)
+
+The two blue paths follow the same address. Linux stops at entry 1 in the software page table root because it is empty. The CPU follows entry 1 in the hardware page table root to the frame. The green arrows show how the mapping got there. Asterinas checked the range and asked vOSTD to install the page.
+
+**Ownership is per PML4 entry.** Linux maintains kernel entries 256–511 in both roots. vOSTD writes user entries 0–255 in the hardware page table root and attaches the PUDs itself. These entries span 128 TiB, subject to the [guest's address limits](../tenant-memory-on-linux-page-tables.md#creating-a-space). Each mm needs one extra 4 KiB root page. Each user mapping exists only once.
+
+### Binding the hardware page table root to the mm
+
+**Creation.** Linux allocates both roots and binds the hardware page table root to the delegated mm. The [endovisor](../../endovisor/README.md) publishes that root's physical address and the space's generation in the [space record](../the-kernelet-abi.md#the-three-tables). Linux must prevent a native `fork` or `clone` from inheriting this binding.
+
+**Activation.** The guest [selects an address space](../tenant-memory-on-linux-page-tables.md#the-address-space-switch). The carrier adopts it just before returning to user mode. Linux loads the selected mm's hardware page table root if the mm has changed and uses that same root when reconstructing or checking CR3.
+
+Each delegated mm keeps one hardware page table root throughout its lifetime. Linux [can skip a reload](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/tlb.c#L840-L945) when the mm stays the same. Replacing the root in place could leave a CPU using the old one.
+
+**Invalidation.** Linux still tracks which CPUs have used the target mm and which translations they must discard. A backend that identifies the target by [the physical address of `mm->pgd`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/hyperv/mmu.c#L81-L90) must use the hardware page table root's physical address or decline delegation.
+
+### Routing the first write fault to the guest
+
+Consider the first write in the diagram, before a translation exists for that page. A hook [before Linux looks for a VMA](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/fault.c#L1324-L1334) replaces the [VMA callbacks](../tenant-memory-on-linux-page-tables.md#faults). It records the hardware fault for the [resume hook](../into-user-mode-and-back.md#coming-back-by-an-exception) to deliver to Asterinas.
+
+*Proposed pseudocode for a user address. Kernel copies use Linux's fault recovery.*
+
+```text
+on_page_fault(regs, address, error):
+    if kernel_mode(regs) or not delegated(current.mm):
+        return linux_fault_path(regs, address, error)
+    require live_carrier_for(current.mm, loaded_root()) or stop
+    record_exception(address, error)
+    request_resume_hook()
+
+when user_run returns the exception to Asterinas:
+    with process.vmar.read_lock():
+        mapping = process.vmar.lookup(address)
+        if missing(mapping) or not mapping.allows(error.access):
+            return report_invalid_access()
+        mapping.resolve_fault(address, error, process.vm_space)
+    retry_instruction_on_success()
+```
+
+In the example, the first page passes both checks. Asterinas supplies a frame and calls `cursor.map`. A write to the read-only tail fails the permission check. A write in the gap fails the range lookup. Neither invalid write installs a page.
+
+## 5. Safety of the delegated mm
+
+Linux retains access to the physical pages holding the guest's tables. Its software and hardware walks may disagree about a user address, but must agree about every shared kernel mapping. These properties impose three requirements on Linux.
+
+### 5.1. How can we ensure that Linux does not modify the guest's user page tables during delegation?
+
+**Linux must honor a new ownership contract for each delegated mm.** During delegation, vOSTD is the only software allowed to modify entries 0–255 of the hardware page table root or the user tables below them. Linux may update entries 256–511 for kernel mappings, but must never overwrite the whole root. Linux retains write access through its direct map, so this contract relies on [trusted Linux code](../../introduction/threat-model.md#who-has-to-be-trusted).
+
+**Separate roots narrow the audit.** Linux keeps the user entries of `mm->pgd` empty and rejects attempts to install or import user tables there. A walk starting at `mm->pgd` therefore cannot reach the guest's user tables. We must audit every Linux path that bypasses `mm->pgd` and accesses the hardware page table root or a lower user table through a direct pointer.
+
+For the four-level x86-64 prototype, we reviewed three such sites in Linux 6.16. Only two needed new checks. This count excludes code that merely loads or compares the root address without reading or writing any entries.
+
+- **One writer.** [`sync_global_pgds_l4()`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/init_64.c#L170-L212) obtains root pointers from `pgd_list`. Its callers pass only kernel addresses when [extending the direct map](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/init_64.c#L725-L771) or [mapping page metadata](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/init_64.c#L1546-L1568), so it updates only [kernel entries](#53-how-does-linux-keep-kernel-mappings-in-sync-across-the-two-page-table-roots).
+- **Two readers.** [`dump_pagetable()`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/fault.c#L350-L388) and [`show_fault_oops()`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/fault.c#L508-L535) read the root address from CR3. The prototype makes both skip guest user addresses so that neither can follow a pointer while vOSTD reclaims the table.
+
+On [forced termination](#normal-retirement-and-forced-termination), the host may take ownership and clear the user entries only after it has stopped all guest access.
+
+### 5.2. Can a carrier run correctly when Linux and the CPU disagree about user mappings?
+
+A user instruction can access a page that Linux cannot find through `mm->pgd`. Some Linux services depend on both lookups succeeding. **We found no such service that the current x86-64 carrier must use.**
+
+**The carrier's required memory operations use one view at a time.** [Activation and invalidation](#binding-the-hardware-page-table-root-to-the-mm) use the mm and its hardware page table root. [Fault handling](#routing-the-first-write-fault-to-the-guest) uses the hardware error and the guest's range tree. Neither needs Linux to find a user PTE.
+
+A host operation can still read user data through hardware translation. For example, perf can [sample the user stack](https://github.com/torvalds/linux/blob/v6.16/arch/x86/events/core.c#L2954-L2988) even when its separate page-size lookup reports no mapping.
+
+#### A host futex wake can fail at thread exit
+
+At thread exit, Linux uses [the same user virtual address](https://github.com/torvalds/linux/blob/v6.16/kernel/fork.c#L1418-L1429) stored in `clear_child_tid` to write zero and then call `FUTEX_WAKE`. The CPU can translate that address and complete the store, but the shared futex wake fails because Linux [cannot find the backing page through `mm->pgd`](https://github.com/torvalds/linux/blob/v6.16/kernel/futex/core.c#L631-L648) to identify the wait queue.
+
+**The carrier avoids this dependency.** During [exec](../carriers.md#a-carrier-is-born-by-fork-and-exec), Linux [clears the old registration](https://github.com/torvalds/linux/blob/v6.16/fs/exec.c#L845-L860) before the carrier adopts the delegated mm. The [syscall hook](../carrier-hooks.md) routes subsequent tenant registrations to the guest. Forwarding those registrations to host Linux would invalidate this argument.
+
+### 5.3. How does Linux keep kernel mappings in sync across the two page table roots?
+
+The software and hardware page table roots occupy separate pages, but both must resolve a kernel address to the same frame. **The roots share lower kernel tables. Linux propagates new top-level links to both roots through its existing list of page directories.**
+
+**Registering both roots.** Linux creates the software page table root through [the usual path](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/pgtable.c#L328-L353). The prototype allocates the hardware page table root separately and calls [`pgd_ctor()`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/pgtable.c#L82-L100) under `pgd_lock`. The constructor copies the kernel entries from `swapper_pg_dir` and registers the page in `pgd_list`. Both roots appear on this list.
+
+**Updating an existing subtree.** Suppose entry 300 in each root points to the same kernel PUD. A change to a PTE below it is visible through both roots. Linux still invalidates stale translations in the usual way.
+
+**Adding a new subtree.** If [extending the kernel direct map](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/init_64.c#L738-L770) requires a new PUD, Linux fills the missing link in every registered root.
+
+*Simplified pseudocode for [Linux 6.16's `sync_global_pgds_l4`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/init_64.c#L170-L212) for one newly populated kernel entry.*
+
+```text
+sync_kernel_entry(i):
+    link = swapper_pg_dir[i]
+    with pgd_lock:
+        for root in pgd_list:
+            with root.mm.page_table_lock:
+                if empty(root[i]):
+                    root[i] = link
+                else:
+                    assert same_pud(root[i], link)
+```
+
+Registration and propagation both hold `pgd_lock`. A new root either copies the link at creation or joins the list in time to receive it. The existing mechanism fills empty entries and checks that populated entries already point to the same PUD. It assumes Linux keeps that link stable.
+
+## 6. Managing the lifetime of user mappings
+
+<details>
+<summary>Implementation details</summary>
+
+Linux allocates and frees the two root pages. The kernelet must ensure that every user entry points to an authorized frame, that concurrent updates are safe and that an old mapping can no longer be used when its frame is reassigned.
+
+### Accessing a shared root from Rust
+
+Linux and vOSTD write different entries in the same physical page. Creating an exclusive Rust reference to the whole hardware page table root would claim access to Linux's entries too. Instead, vOSTD's private `unsafe` code validates the full user range and accesses one aligned entry at a time.
+
+The kernel proper can request mapping changes through the [cursor interface](../what-vostd-adds-on-top.md#the-range-lock). It receives neither a root pointer nor an operation that writes arbitrary entry bits.
+
+### Checking frame ownership before installing a mapping
+
+Today `klet_space_insert` in `endovisor/space.c` checks each frame against the sandbox's [grant](../the-kernelet-abi.md#the-grant-and-the-direct-map), the physical memory the host assigned to it. With direct edits the host loses that independent check. vOSTD must enforce two rules.
+
+- A leaf accepts only a live user frame (`UFrame`) from this grant. The mapping owns a reference even when vOSTD [withholds it from the hardware table](../what-vostd-adds-on-top.md#a-page-without-read-permission).
+- A table link names an initialized table of the right level in the same space. A bounded pool within the grant supplies these pages. They must never be exposed as user frames. Linux accounts for the two roots separately.
+
+### Concurrent installation of the first PUD
+
+The first mapping in the [example above](#ownership-of-user-ranges-and-page-table-entries) needs a PUD at entry 1 of the hardware page table root. Two vCPUs mapping different pages in that 512 GiB region can hold disjoint [range locks](../what-vostd-adds-on-top.md#the-range-lock) and still race to install the same PUD.
+
+*Proposed pseudocode in vOSTD. The caller holds a live space reference and has checked the entire user range.*
+
+```text
+user_pud(space, address):
+    i = address >> 39
+    require i < 256
+    slot = space.hardware_page_table_root.user_entry(i)
+    entry = load_acquire(slot)
+    if present(entry):
+        return checked_pud(space, entry)
+
+    candidate = reserve_zeroed_pud(space) or fail
+    if publish_if_empty(slot, candidate):
+        return candidate
+
+    release_unpublished(candidate)
+    return checked_pud(space, load_acquire(slot))
+```
+
+`publish_if_empty` uses an atomic compare-and-exchange with release ordering. Only a fully initialized table can become visible. The losing vCPU releases its own candidate and follows the winning link with an acquire load. The caller holds its range lock while using the PUD. Detaching the PUD requires exclusive access to the entire 512 GiB range it covers.
+
+### Copying user data from the intended address space
+
+A kernel copy can target a different address space from the one currently loaded. If the guest selects B while A's hardware page table root is still loaded, a direct copy intended for B can read A's data without faulting.
+
+The initial design keeps [vOSTD's software copy](../what-vostd-adds-on-top.md#copying-to-and-from-the-tenant). It walks the target space's hardware page table explicitly and copies through the frame's kernel address. This affects kernel copies only. User instructions still use hardware translation.
+
+A later direct-copy optimization could use a user pointer after checking the selected space, its generation, the carrier's mm and the loaded hardware page table root within the protected operation. On mismatch it must fall back to the software copy. After a partial fault, it must copy only the remaining bytes.
+
+### Revoking write access at `fork`
+
+At a guest `fork`, Asterinas copies the parent's ranges into a new `Vmar`. The endovisor creates a fresh delegated mm for the child. Parent and child have separate user page tables but can share private data frames until either writes.
+
+To share a writable page safely, vOSTD must revoke the parent's write access before the child runs. vOSTD clears the writable bit with an atomic compare-and-exchange so it can preserve concurrent updates to the accessed and dirty bits. An existing writable translation or a software copy in progress can still modify the frame.
+
+<div class="background">
+
+**x86: cached translations and kernel aliases.** A CPU's translation lookaside buffer (TLB) can remember a writable translation after the entry changes. A cross-CPU invalidation, or *shootdown*, removes that permission from use. Separately, the kernel's direct map gives a physical frame a kernel address. A software copy may already have checked the old permission and retained that kernel address. Invalidating the user translation leaves the kernel address usable.
+
+</div>
+
+*Proposed pseudocode for a batch of writable private pages. The child stays unpublished until all batches succeed.*
+
+```text
+share_batch(parent, child, range):
+    reserve tables and bookkeeping or fail
+    with exclusive access to the affected mappings:
+        for each writable private page in range:
+            retain a frame reference for the child
+            write_protect(parent, page)
+            install_read_only(child, page)
+        mark the range as pending synchronization
+
+    linux.invalidate_and_wait(parent.mm, range)
+    vostd.wait_for_prior_software_copies()
+    finish_pending_range(parent, child, range)
+```
+
+Conflicting edits wait until both the CPU invalidation and prior software copies have finished. Neither wait holds a node lock needed by a reader. Linux invalidates the **parent's** mm even if the carrier has selected another space.
+
+On failure the child stays unpublished. Its mappings must be removed and any pending invalidations completed before references are released. The parent may remain read-only.
+
+### Reusing a frame after `unmap`
+
+The same two waits apply when a mapping is removed. vOSTD clears the PTE and retains its frame reference until Linux has invalidated old translations and earlier software copies have finished. The [vOSTD cursor interface](../../vostd/README.md) must keep this guarantee even if a safe caller [forgets a cursor](../../introduction/threat-model.md#what-can-vostd-assume-about-a-caller). The trusted implementation must own the pending references.
+
+### Normal retirement and forced termination
+
+On normal retirement, vOSTD blocks new users, drains outstanding accesses and clears the user entries in the hardware page table root. Linux invalidates the entire mm with `freed_tables` set. Once old translations and readers are gone, vOSTD can release the lower tables and data references.
+
+On [forced termination](../stopping-a-kernelet.md#eviction), a vCPU can still publish a PUD without making a host call. The endovisor must stop all carriers and prevent reentry before taking over the user entries in the hardware page table root. It then detaches the trees, invalidates old translations and drains host accesses. It can reclaim the entire grant from its own records, including pages never linked into a table.
+
+**The roots can outlive the user tree.** A Linux kernel thread can [keep a borrowed mm](https://docs.kernel.org/6.16/mm/active_mm.html) after the last user has gone. Linux keeps kernel mappings valid in both roots until the final mm reference is dropped. At that point `pgd_dtor()` removes the hardware page table root from `pgd_list` before Linux frees it alongside the software page table root.
+
+</details>
+
+## 7. Drawbacks and discussion
+
+### Changes to Linux memory management invariants
+
+For a delegated mm, Linux can no longer assume that `mm->pgd` identifies the root loaded into CR3 or that a missing software mapping means the CPU cannot access the page. Linux must [select the hardware page table root](#binding-the-hardware-page-table-root-to-the-mm) when loading or checking CR3. We must also check whether [services the carrier relies on](#52-can-a-carrier-run-correctly-when-linux-and-the-cpu-disagree-about-user-mappings) require both views to agree.
+
+**Separate roots make page table ownership easier to verify than [NO VMA alone](#concurrent-readers-complicate-page-table-reclamation).** With one root, we must show that every Linux walker that can reach a guest table tolerates concurrent updates and finishes before vOSTD reclaims the table. With separate roots, a walk from `mm->pgd` for any user address stops at the root. Only [paths that bypass that root](#51-how-can-we-ensure-that-linux-does-not-modify-the-guests-user-page-tables-during-delegation) need individual review for concurrent access to guest tables.
+
+### Memory cost of the extra root
+
+Separating the two page table roots costs **4 KiB per delegated mm**, regardless of how much user memory the process maps.

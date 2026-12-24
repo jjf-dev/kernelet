@@ -32,6 +32,7 @@
     - [2026-11-08 TypedIO](design/proposals/2026-11-08-typed-io.md)
     - [2026-11-09 FPU state management](design/proposals/2026-11-09-fpu-state-management.md)
     - [2026-12-15 Carrier scheduling isolation and time slice extensions](design/proposals/2026-12-15-carrier-scheduling.md)
+    - [2026-12-24 Delegating user address spaces to Kernelet](design/proposals/2026-12-24-delegating-user-address-spaces.md)
 
 # Endovisor
 
