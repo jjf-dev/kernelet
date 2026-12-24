@@ -39,7 +39,7 @@ pub(in crate::mm) use self::{
     entry::Entry,
     pte_state::{PteState, PteStateRef},
 };
-use super::{PageTableConfig, PteTrait, nr_subpage_per_huge};
+use super::{PageTableConfig, PteTrait, decode_table, nr_subpage_per_huge};
 use crate::{
     mm::{
         FrameAllocOptions, HasPaddr, Infallible, PagingConstsTrait, PagingLevel, VmReader,
@@ -299,7 +299,7 @@ unsafe impl<C: PageTableConfig> AnyFrameMeta for PageTablePageMeta<C> {
                 PteScalar::PageTable(child_pt_addr, _) => {
                     // SAFETY: The PTE points to a page table node. The ownership
                     // of the child is transferred to the child then dropped.
-                    drop(unsafe { PageTableNode::<C>::from_raw(C::decode_table(child_pt_addr)) });
+                    drop(unsafe { PageTableNode::<C>::from_raw(decode_table(child_pt_addr)) });
                 }
                 PteScalar::Mapped(pa, prop) => {
                     // SAFETY: The PTE points to a mapped item. The ownership

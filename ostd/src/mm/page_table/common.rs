@@ -38,7 +38,6 @@ pub(crate) enum PageTableError {
 ///
 /// The implementor must ensure that `item_raw_info`, `item_into_raw`,
 /// `item_from_raw`, and `item_ref_from_raw` are implemented correctly so that:
-///  - `encode_table` and `decode_table` round-trip every live table frame;
 ///  - `item_into_raw` is not overridden;
 ///  - `item_raw_info` returns the exact same values as if called with
 ///    `item_into_raw`;
@@ -64,21 +63,6 @@ pub(crate) unsafe trait PageTableConfig:
     /// tables need `'static` lifetime to be shared with user page tables.
     /// Other page tables do not need to set this to `false`.
     const TOP_LEVEL_CAN_UNMAP: bool = true;
-
-    /// Encodes a live table frame's address for a hardware link.
-    fn encode_table(paddr: Paddr) -> Paddr {
-        paddr
-    }
-
-    /// Recovers the original frame address from a hardware link.
-    ///
-    /// # Safety
-    ///
-    /// The caller must hold a live link produced by `encode_table` or
-    /// otherwise prevent its frame from being reclaimed.
-    unsafe fn decode_table(address: Paddr) -> Paddr {
-        address
-    }
 
     /// The type of the page table entry.
     type E: PteTrait;

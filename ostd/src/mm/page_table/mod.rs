@@ -41,6 +41,18 @@ mod test;
 
 pub(crate) mod boot_pt;
 
+// A hardware table link contains the frame's own physical address in OSTD.
+fn encode_table(paddr: Paddr) -> Paddr {
+    paddr
+}
+
+/// # Safety
+///
+/// The link must refer to a live page table node.
+unsafe fn decode_table(address: Paddr) -> Paddr {
+    address
+}
+
 /// Returns the highest supported page level whose size fits in `len` bytes, or level 1.
 ///
 /// This bounds the level of any page in the range, regardless of alignment.
@@ -375,8 +387,7 @@ pub(super) unsafe fn page_walk<C: PageTableConfig>(
         match cur_pte.to_repr(cur_level) {
             PteScalar::Absent => return None,
             PteScalar::PageTable(next_pt_addr, _) => {
-                // SAFETY: The read guard protects the link during the walk.
-                pt_addr = paddr_to_vaddr(unsafe { C::decode_table(next_pt_addr) });
+                pt_addr = paddr_to_vaddr(next_pt_addr);
                 continue;
             }
             PteScalar::Mapped(frame_paddr, prop) => {

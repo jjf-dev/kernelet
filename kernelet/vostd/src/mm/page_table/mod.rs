@@ -54,6 +54,19 @@ impl PagingConstsTrait for Subtree {
 const REGION: usize = page_size::<Subtree>(4);
 const LEAF_SPAN: usize = page_size::<Subtree>(2);
 
+// A hardware table link contains the host address of the grant frame.
+fn encode_table(paddr: Paddr) -> Paddr {
+    meta::to_host(paddr).0
+}
+
+/// # Safety
+///
+/// The link must refer to a live page table node in this grant.
+unsafe fn decode_table(address: Paddr) -> Paddr {
+    // SAFETY: The caller pins the node through its link or a read guard.
+    unsafe { meta::from_host(HostPaddr(address)) }
+}
+
 #[derive(Clone, Debug)]
 struct UserPtConfig;
 
@@ -66,15 +79,6 @@ unsafe impl PageTableConfig for UserPtConfig {
     type C = Subtree;
     type Item = (UFrame, PageProperty);
     type ItemRef<'a> = (FrameRef<'a, dyn AnyUFrameMeta>, PageProperty);
-
-    fn encode_table(paddr: Paddr) -> Paddr {
-        meta::to_host(paddr).0
-    }
-
-    unsafe fn decode_table(address: Paddr) -> Paddr {
-        // SAFETY: The caller retains the table link or its detached frame.
-        unsafe { meta::from_host(HostPaddr(address)) }
-    }
 
     fn item_raw_info(item: &Self::Item) -> (Paddr, PagingLevel, PageProperty) {
         (meta::to_host(item.0.paddr()).0, 1, item.1)
