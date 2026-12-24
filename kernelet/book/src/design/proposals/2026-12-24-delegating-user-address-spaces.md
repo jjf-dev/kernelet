@@ -1,7 +1,7 @@
 # 2026-12-24 Delegating user address spaces to Kernelet
 
 - Status: Draft
-- Author: Codex
+- Author: [StevenJiang1110](https://github.com/StevenJiang1110)
 - Affected chapters: [Tenant memory](../tenant-memory-on-linux-page-tables.md), [What vOSTD adds on top](../what-vostd-adds-on-top.md), [The kernelet ABI](../the-kernelet-abi.md) and [Stopping a kernelet](../stopping-a-kernelet.md)
 
 ## 1. Motivation
