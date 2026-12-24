@@ -175,17 +175,32 @@ On [forced termination](#normal-retirement-and-forced-termination), the host may
 
 ### 5.2. Can a carrier run correctly when Linux and the CPU disagree about user mappings?
 
-A user instruction can access a page that Linux cannot find through `mm->pgd`. Some Linux services depend on both lookups succeeding. **We found no such service that the current x86-64 carrier must use.**
+**Yes. In the current x86-64 configuration, the carrier can run without Linux finding the guest's user mappings in `mm->pgd`.** A failed software lookup means Linux manages no mapping at that address. The CPU may still be able to access it.
 
-**The carrier's required memory operations use one view at a time.** [Activation and invalidation](#binding-the-hardware-page-table-root-to-the-mm) use the mm and its hardware page table root. [Fault handling](#routing-the-first-write-fault-to-the-guest) uses the hardware error and the guest's range tree. Neither needs Linux to find a user PTE.
+Linux can [switch address spaces and invalidate cached translations](#binding-the-hardware-page-table-root-to-the-mm) without looking up a user PTE. It [forwards user faults](#routing-the-first-write-fault-to-the-guest) to Asterinas, which checks the guest's own address ranges. Asterinas handles operations such as futex wakes that need to identify the underlying page. vOSTD and the endovisor are responsible for revoking guest mappings, even when Linux kills a carrier.
 
-A host operation can still read user data through hardware translation. For example, perf can [sample the user stack](https://github.com/torvalds/linux/blob/v6.16/arch/x86/events/core.c#L2954-L2988) even when its separate page-size lookup reports no mapping.
+<details>
+<summary>Examples from thread exit, memory pressure and address space teardown</summary>
 
 #### A host futex wake can fail at thread exit
 
-At thread exit, Linux uses [the same user virtual address](https://github.com/torvalds/linux/blob/v6.16/kernel/fork.c#L1418-L1429) stored in `clear_child_tid` to write zero and then call `FUTEX_WAKE`. The CPU can translate that address and complete the store, but the shared futex wake fails because Linux [cannot find the backing page through `mm->pgd`](https://github.com/torvalds/linux/blob/v6.16/kernel/futex/core.c#L631-L648) to identify the wait queue.
+At thread exit, Linux uses [the virtual address stored in `clear_child_tid`](https://github.com/torvalds/linux/blob/v6.16/kernel/fork.c#L1418-L1429) to write zero and then call `FUTEX_WAKE`. The CPU can complete the store, but Linux cannot [find the backing page](https://github.com/torvalds/linux/blob/v6.16/kernel/futex/core.c#L631-L648) through `mm->pgd` to identify the shared futex's wait queue.
 
-**The carrier avoids this dependency.** During [exec](../carriers.md#a-carrier-is-born-by-fork-and-exec), Linux [clears the old registration](https://github.com/torvalds/linux/blob/v6.16/fs/exec.c#L845-L860) before the carrier adopts the delegated mm. The [syscall hook](../carrier-hooks.md) routes subsequent tenant registrations to the guest. Forwarding those registrations to host Linux would invalidate this argument.
+The carrier avoids this dependency. Linux [clears the old registration during exec](https://github.com/torvalds/linux/blob/v6.16/fs/exec.c#L845-L860) before the carrier adopts the delegated mm. The [syscall hook](../carrier-hooks.md) routes subsequent registrations and futex operations to Asterinas.
+
+#### The Linux OOM reaper cannot reclaim guest pages
+
+When Linux runs out of memory, the [out-of-memory (OOM) reaper](https://github.com/torvalds/linux/blob/v6.16/mm/oom_kill.c#L515-L562) scans the victim's VMAs to unmap eligible pages. A delegated mm has no VMAs, so the scan can finish successfully without revoking a single hardware mapping. The current Kernelet VMA also falls outside this mechanism because the reaper skips `VM_PFNMAP` mappings.
+
+If Linux kills a carrier, [the sandbox shuts down](../stopping-a-kernelet.md#stopping-from-outside). The endovisor must revoke the guest mappings before returning the sandbox's [memory grant](../the-kernelet-abi.md#the-grant-and-the-direct-map) to Linux.
+
+#### Linux skips user page table teardown in `exit_mmap()`
+
+A carrier can exit while it still uses the delegated mm. The endovisor also holds a user reference to that mm. When the last user reference is dropped, [`exit_mmap()`](https://github.com/torvalds/linux/blob/v6.16/mm/mmap.c#L1266-L1297) finds no VMA and skips unmapping, freeing user page tables and flushing their cached translations.
+
+vOSTD must detach the user tables and request a TLB flush during [normal retirement](#normal-retirement-and-forced-termination). On forced termination, the endovisor takes over once all carriers have stopped. Linux keeps both root pages until the final mm reference is dropped.
+
+</details>
 
 ### 5.3. How does Linux keep kernel mappings in sync across the two page table roots?
 
