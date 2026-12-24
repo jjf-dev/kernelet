@@ -842,6 +842,7 @@ fn check_grant() {
     check_unmap_at_exhaustion::<512>(&options, total, true);
     check_sparse_subtrees();
     check_cow_batches();
+    check_partial_leaf_batches();
 }
 
 fn check_frame_references(options: &FrameAllocOptions) {
@@ -1019,6 +1020,48 @@ fn check_cow_batches() {
     }
     assert_eq!(allocator::frames_in_use(), before);
     println!("MEM-RESULT sparse COW and whole-space reclamation passed");
+}
+
+// Fill an existing L1 across two COW windows and a partial removal batch.
+// Both retained endpoints must survive removal of the sparse middle.
+fn check_partial_leaf_batches() {
+    let parent = VmSpace::new();
+    let child = VmSpace::new();
+    let before = allocator::frames_in_use();
+    let ro = PageProperty::new_user(PageFlags::R, CachePolicy::Writeback);
+    let range = REGION_A..REGION_A + 70 * PAGE_SIZE;
+    let guard = disable_preempt();
+    let mut src = parent.cursor_mut(&guard, &range).unwrap();
+    let mut dst = child.cursor_mut(&guard, &range).unwrap();
+    src.map(new_frames(1).pop().unwrap(), ro);
+    let mut frames = new_frames(67);
+    let mut slots: [_; 68] = core::array::from_fn(|i| if i == 31 { None } else { frames.pop() });
+    assert_eq!(src.map_batch(&mut slots, rw()), 67);
+    src.map(new_frames(1).pop().unwrap(), ro);
+    src.jump(REGION_A).unwrap();
+    let prior = stats();
+    assert_eq!(dst.try_copy_cow_from(&mut src, range.len()), Some(69));
+    src.flusher().issue_tlb_flush(TlbFlushOp::for_all());
+    src.flusher().dispatch_tlb_flush();
+    assert_eq!(stats().since(&prior).protects, 67);
+    for cursor in [&mut src, &mut dst] {
+        cursor.jump(REGION_A + PAGE_SIZE).unwrap();
+        assert_eq!(cursor.unmap(68 * PAGE_SIZE), 67);
+        cursor.jump(REGION_A).unwrap();
+        for va in [REGION_A, range.end - PAGE_SIZE] {
+            assert_eq!(cursor.find_next(range.end - cursor.virt_addr()), Some(va));
+            let (_, item) = cursor.query().unwrap();
+            let flags = item.unwrap().prop().flags;
+            assert_eq!(flags & PageFlags::RWX, PageFlags::R);
+            if va == REGION_A {
+                cursor.jump(va + PAGE_SIZE).unwrap();
+            }
+        }
+        cursor.jump(REGION_A).unwrap();
+        assert_eq!(cursor.unmap(range.len()), 2);
+    }
+    drop(frames);
+    assert_eq!(allocator::frames_in_use(), before);
 }
 
 // Cross a PML4 boundary, then skip holes to the final user slot. All

@@ -377,7 +377,7 @@ impl Core<'_> {
     }
 
     fn next_mapped(&self, va: Vaddr, end: Vaddr) -> Option<Vaddr> {
-        self.space.backend().next_mapped(va, end)
+        self.space.backend().next_mapped(va, end).map(|(va, _)| va)
     }
 
     fn query(&mut self) -> Result<(Range<Vaddr>, Option<VmQueriedItem<'_>>)> {
@@ -520,6 +520,8 @@ impl<'a> CursorMut<'a> {
             assert!(self.core.next_mapped(range.start, range.end).is_none());
             prev = range.end;
         }
+        let mut total_copied = 0;
+        let mut total_protected = 0;
         for (range, count) in ranges {
             let (copied, protected) = self
                 .core
@@ -527,9 +529,11 @@ impl<'a> CursorMut<'a> {
                 .backend()
                 .copy_cow(src.core.space.backend(), range.clone());
             *count = copied;
-            MAPS.fetch_add(copied as u64, Ordering::Relaxed);
-            PROTECTS.fetch_add(protected as u64, Ordering::Relaxed);
+            total_copied += copied;
+            total_protected += protected;
         }
+        MAPS.fetch_add(total_copied as u64, Ordering::Relaxed);
+        PROTECTS.fetch_add(total_protected as u64, Ordering::Relaxed);
         true
     }
 
@@ -598,12 +602,11 @@ impl<'a> CursorMut<'a> {
         mut op: impl FnMut(&mut PageFlags, &mut CachePolicy),
     ) -> Option<Range<Vaddr>> {
         let end = self.core.end_for(len);
-        let Some(va) = self.core.next_mapped(self.core.va, end) else {
+        let space = self.core.space;
+        let Some((va, old)) = space.backend().next_mapped(self.core.va, end) else {
             self.core.va = end;
             return None;
         };
-        let space = self.core.space;
-        let VmQueriedItem::MappedRam { prop: old, .. } = self.core.slot(va).unwrap();
         let mut new = old;
         op(&mut new.flags, &mut new.cache);
         assert_eq!(new.cache, CachePolicy::Writeback);

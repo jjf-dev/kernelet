@@ -11,6 +11,8 @@
 //! empty slots. Lockless copies instead use the guest copy grace period.
 
 mod common;
+// The shared OSTD cursor also provides operations for other page sizes.
+#[expect(dead_code, reason = "vOSTD only needs part of the native cursor API")]
 mod cursor;
 mod node;
 
@@ -21,7 +23,7 @@ use core::{
 
 use common::{PageTableConfig, PageTableError, is_valid_range, load_pte, pte_index, store_pte};
 pub(crate) use common::{PteScalar, PteTrait};
-use cursor::{Cursor, CursorMut, PageTableFrag};
+use cursor::{CursorMut, PageTableFrag};
 use node::{Entry, PageTableGuard, PageTableNode, PageTableNodeRef, PteState, PteStateRef};
 
 use super::{
@@ -34,7 +36,7 @@ use super::{
 use crate::{
     arch::mm::PageTableEntry,
     sync::RcuDrop,
-    task::{atomic_mode::InAtomicMode, disable_preempt},
+    task::atomic_mode::{AsAtomicModeGuard, InAtomicMode},
 };
 
 #[derive(Clone, Debug)]
@@ -154,6 +156,18 @@ pub(super) fn walk(root: HostPaddr, va: Vaddr) -> Option<Leaf> {
     })
 }
 
+/// Locks the final node of a walk without reacquiring the ancestor locks.
+///
+/// # Safety
+///
+/// `addr` must name a live L1 reached by a user page table walk. Hold the space's
+/// table lock from that walk until the guard and all its borrows are gone.
+unsafe fn lock_leaf(addr: HostPaddr, pin: &dyn InAtomicMode) -> PageTableGuard<'_, UserPtConfig> {
+    // SAFETY: The caller pins the link and its grant frame for the borrow.
+    let node = unsafe { PageTableNodeRef::<UserPtConfig>::borrow_paddr(meta::from_host(addr)) };
+    node.lock(pin)
+}
+
 impl Backend {
     // The caller holds the table lock. The PML4 link retains its reference
     // while each short-lived cursor uses a separate handle to the same PUD.
@@ -191,8 +205,8 @@ impl Backend {
         })
     }
 
-    // Group adjacent slots under a single native L1 cursor. A hole must
-    // never allocate a table, even when the grant is completely full.
+    // A batch never crosses an L1 boundary. Use the native cursor to
+    // allocate a missing path only after finding a frame to install.
     pub(super) fn install(
         &self,
         start: Vaddr,
@@ -209,77 +223,87 @@ impl Backend {
             };
             assert!((0x10000..MAX_USERSPACE_VADDR).contains(&va));
             let limit = count.min(index + (LEAF_SPAN - va % LEAF_SPAN) / PAGE_SIZE);
-            let _guard = self.tables.read();
-            let table = self.subtree(va, true).unwrap();
-            let pin = disable_preempt();
-            let off = va % REGION;
-            let range = off..off + (limit - index) * PAGE_SIZE;
-            let mut cursor = CursorMut::new(&table, &pin, &range, 1).unwrap();
-            let mut item = Some(first);
-            while index < limit {
-                if let Some((frame, prop)) = item.take() {
+            let table_lock = self.tables.read();
+            let pin = table_lock.as_atomic_mode_guard();
+            let entries = core::iter::once((index, first))
+                .chain((index + 1..limit).filter_map(|i| take(i).map(|item| (i, item))))
+                .map(|(i, (frame, prop))| {
                     assert_eq!(prop.cache, CachePolicy::Writeback);
-                    let dest = (start + index * PAGE_SIZE) % REGION;
-                    if cursor.virt_addr() != dest {
-                        cursor.jump(dest).unwrap();
+                    (
+                        start + i * PAGE_SIZE,
+                        (frame, PageProperty::new_user(prop.flags, prop.cache)),
+                    )
+                });
+            if let Some(addr) = leaf_table(self.root(), va) {
+                // SAFETY: The shared table lock pins this L1 across the batch.
+                let mut leaf = unsafe { lock_leaf(addr, pin) };
+                for (dest, item) in entries {
+                    let mut entry = leaf.entry(pte_index::<Subtree>(dest, 1));
+                    assert!(matches!(entry.to_ref(), PteStateRef::Absent));
+                    let old = entry.replace(PteState::Mapped(RcuDrop::new(item)));
+                    debug_assert!(old.is_absent());
+                    installed += 1;
+                }
+            } else {
+                let table = self.subtree(va, true).unwrap();
+                let off = va % REGION;
+                let range = off..off + (limit - index) * PAGE_SIZE;
+                let mut cursor = CursorMut::new(&table, pin, &range, 1).unwrap();
+                for (dest, item) in entries {
+                    if cursor.virt_addr() != dest % REGION {
+                        cursor.jump(dest % REGION).unwrap();
                     }
                     // SAFETY: The exclusive range lock and native cursor
                     // exclude writers. Only a live grant UFrame can enter.
-                    unsafe { cursor.map((frame, PageProperty::new_user(prop.flags, prop.cache))) };
+                    unsafe { cursor.map(item) };
                     installed += 1;
                 }
-                index += 1;
-                if index < limit {
-                    item = take(index);
-                }
             }
+            index = limit;
         }
         self.mapped.fetch_add(installed, Ordering::Relaxed);
         installed
     }
 
-    // Clone a small window of leaves under one source cursor. Release that
-    // cursor before locking any destination nodes, even for opposing copies.
+    // Clone a small window of leaves under one source node lock. Release
+    // it before locking any destination nodes, even for opposing copies.
     pub(super) fn copy_cow(&self, src: &Backend, range: Range<Vaddr>) -> (usize, usize) {
         let mut copied = 0;
         let mut protected = 0;
         let mut start = range.start;
-        while let Some(first) = src.next_mapped(start, range.end) {
+        while start < range.end {
             let mut items = [const { None }; 32];
-            let end = range
-                .end
-                .min(first + items.len() * PAGE_SIZE)
-                .min((first | (LEAF_SPAN - 1)) + 1);
-            let off = first % REGION;
-            let span = off..off + (end - first);
-            {
-                let _guard = src.tables.read();
-                let table = src.subtree(first, false).unwrap();
-                let pin = disable_preempt();
-                let mut cursor = CursorMut::new(&table, &pin, &span, 1).unwrap();
-                while cursor.virt_addr() < span.end {
-                    let remaining = span.end - cursor.virt_addr();
-                    let Some(va) = cursor.find_next(remaining) else {
-                        break;
+            let (first, len) = {
+                let table_lock = src.tables.read();
+                let Some((first, addr, _)) = src.find_leaf(start, range.end) else {
+                    break;
+                };
+                let len = items
+                    .len()
+                    .min((range.end - first) / PAGE_SIZE)
+                    .min((LEAF_SPAN - first % LEAF_SPAN) / PAGE_SIZE);
+                let pin = table_lock.as_atomic_mode_guard();
+                // SAFETY: The shared table lock pins the L1 returned by find_leaf.
+                let mut leaf = unsafe { lock_leaf(addr, pin) };
+                let base = pte_index::<Subtree>(first, 1);
+                for (i, slot) in items[..len].iter_mut().enumerate() {
+                    let mut entry = leaf.entry(base + i);
+                    let PteStateRef::Mapped((frame, mut prop)) = entry.to_ref() else {
+                        continue;
                     };
-                    let (frame, mut prop) = cursor.query().unwrap().1.unwrap();
                     let frame = (*frame).clone();
                     if prop.flags.contains(PageFlags::W) {
+                        entry.protect(&mut |p| p.flags.remove(PageFlags::W));
                         protected += 1;
                     }
-                    // SAFETY: Both user ranges are reserved. The caller
-                    // flushes the parent before the child can run.
-                    unsafe {
-                        cursor.protect_next(PAGE_SIZE, &mut |p| p.flags.remove(PageFlags::W))
-                    }
-                    .unwrap();
                     prop.flags.remove(PageFlags::W | PageFlags::DIRTY);
                     prop.flags.insert(PageFlags::ACCESSED);
-                    items[(va - off) / PAGE_SIZE] = Some((frame, prop));
+                    *slot = Some((frame, prop));
                 }
-            }
-            copied += self.install(first, (end - first) / PAGE_SIZE, |i| items[i].take());
-            start = end;
+                (first, len)
+            };
+            copied += self.install(first, len, |i| items[i].take());
+            start = first + len * PAGE_SIZE;
         }
         (copied, protected)
     }
@@ -289,14 +313,12 @@ impl Backend {
     pub(super) fn replace(&self, va: Vaddr, frame: UFrame, prop: PageProperty) {
         assert_eq!(prop.cache, CachePolicy::Writeback);
         let old = {
-            let _guard = self.tables.read();
+            let table_lock = self.tables.read();
             let addr = leaf_table(self.root(), va).expect("replacement requires a mapped page");
-            let pin = disable_preempt();
+            let pin = table_lock.as_atomic_mode_guard();
             // SAFETY: The table lock pins the live L1 node reached through
             // three typed links. The range lock pins the old leaf.
-            let node =
-                unsafe { PageTableNodeRef::<UserPtConfig>::borrow_paddr(meta::from_host(addr)) };
-            let mut guard = node.lock(&pin);
+            let mut guard = unsafe { lock_leaf(addr, pin) };
             let mut entry = guard.entry(pte_index::<Subtree>(va, 1));
             assert!(matches!(entry.to_ref(), PteStateRef::Mapped(_)));
             let prop = PageProperty::new_user(prop.flags, prop.cache);
@@ -327,10 +349,11 @@ impl Backend {
             }
             let root = self.root();
             for (i, entry) in detached.iter_mut().enumerate() {
-                let raw = slot(&root, i * REGION, 4).swap(0, Ordering::AcqRel);
-                if raw == 0 {
+                let link = slot(&root, i * REGION, 4);
+                if link.load(Ordering::Acquire) == 0 {
                     continue;
                 }
+                let raw = link.swap(0, Ordering::AcqRel);
                 let PteScalar::PageTable(addr, _) = PageTableEntry::from_usize(raw).to_repr(4)
                 else {
                     unreachable!()
@@ -365,109 +388,129 @@ impl Backend {
 
     pub(super) fn lookup(&self, va: Vaddr) -> Option<(Paddr, PageProperty)> {
         let _guard = self.tables.read();
-        let table = self.subtree(va, false)?;
-        let pin = disable_preempt();
-        let off = va % REGION;
-        // Starting at the PUD prevents a query from allocating missing tables.
-        let mut cursor = Cursor::new(&table, &pin, &(off..off + PAGE_SIZE), 3).unwrap();
-        let (frame, prop) = cursor.query().unwrap().1?;
-        Some((frame.paddr(), prop))
+        let leaf = leaf_table(self.root(), va)?;
+        let PteScalar::Mapped(addr, prop) = read(leaf, va, 1) else {
+            return None;
+        };
+        // SAFETY: The caller reserves this slot, including PROT_NONE mappings.
+        Some((unsafe { meta::from_host(HostPaddr(addr)) }, prop))
     }
 
-    pub(super) fn next_mapped(&self, mut va: Vaddr, end: Vaddr) -> Option<Vaddr> {
+    pub(super) fn next_mapped(&self, va: Vaddr, end: Vaddr) -> Option<(Vaddr, PageProperty)> {
         let _guard = self.tables.read();
-        // Skip holes before acquiring node locks. A large sparse query must
-        // not allocate or lock every table between here and the next leaf.
-        while va < end {
+        self.find_leaf(va, end).map(|(va, _, prop)| (va, prop))
+    }
+
+    // Hold the table lock until the returned L1 address is no longer needed.
+    // Skip absent branches and scan consecutive PTEs without restarting at the PML4.
+    fn find_leaf(&self, mut va: Vaddr, end: Vaddr) -> Option<(Vaddr, HostPaddr, PageProperty)> {
+        'walk: while va < end {
             let mut node = self.root();
-            for level in (1..=4).rev() {
-                match read(node, va, level) {
-                    PteScalar::Absent => {
-                        va = (va | (page_size::<Subtree>(level) - 1)) + 1;
-                        break;
-                    }
-                    PteScalar::PageTable(child, _) => node = HostPaddr(child),
-                    PteScalar::Mapped(..) => return Some(va),
+            for level in (2..=4).rev() {
+                let PteScalar::PageTable(child, _) = read(node, va, level) else {
+                    va = (va | (page_size::<Subtree>(level) - 1)) + 1;
+                    continue 'walk;
+                };
+                node = HostPaddr(child);
+            }
+            let limit = end.min((va | (LEAF_SPAN - 1)) + 1);
+            while va < limit {
+                if let PteScalar::Mapped(_, prop) = read(node, va, 1) {
+                    return Some((va, node, prop));
                 }
+                va += PAGE_SIZE;
             }
         }
         None
     }
 
     pub(super) fn protect(&self, va: Vaddr, old: PageFlags, new: PageFlags) {
-        let _guard = self.tables.read();
-        let table = self.subtree(va, false).unwrap();
-        let pin = disable_preempt();
-        let off = va % REGION;
-        let mut cursor = CursorMut::new(&table, &pin, &(off..off + PAGE_SIZE), 1).unwrap();
-        // SAFETY: The exclusive cursor holds an existing user mapping.
-        // Keep privileged bits and the mapped frame unchanged.
+        let table_lock = self.tables.read();
+        let addr = leaf_table(self.root(), va).unwrap();
+        let pin = table_lock.as_atomic_mode_guard();
+        // SAFETY: The shared table lock pins this populated L1.
+        let mut leaf = unsafe { lock_leaf(addr, pin) };
+        // Preserve hardware updates to bits the caller did not change.
         let changed = old ^ new;
-        unsafe {
-            cursor.protect_next(PAGE_SIZE, &mut |prop| {
+        leaf.entry(pte_index::<Subtree>(va, 1))
+            .protect(&mut |prop| {
                 prop.flags = (prop.flags & !changed) | (new & changed);
-            })
-        }
-        .unwrap();
+            });
     }
 
     // Remove up to one L1 table. The outer range lock keeps the affected
     // addresses reserved until the hardware and copy readers have drained.
     pub(super) fn remove_batch(&self, start: Vaddr, end: Vaddr) -> (usize, Vaddr) {
-        let Some(first) = self.next_mapped(start, end) else {
-            return (0, end);
-        };
-        let base = first & !(LEAF_SPAN - 1);
-        let begin = start.max(base);
-        let limit = end.min(base + LEAF_SPAN);
         let mut leaves = [const { None }; 64];
         let mut tables = [None, None, None];
         let mut count = 0;
-        let next;
+        let (first, next);
         {
-            // Pin the path while taking a fragment and checking ancestors.
-            // No CPU can publish a child into a table being detached.
-            let _guard = self.tables.write();
-            let table = self.subtree(first, false).unwrap();
-            let pin = disable_preempt();
-            let offset = begin & !(REGION - 1);
-            let range = (begin - offset)..(limit - offset);
-            let mut cursor = CursorMut::new(&table, &pin, &range, 3).unwrap();
-            while cursor.virt_addr() < range.end && count < leaves.len() {
-                let len = range.end - cursor.virt_addr();
-                // SAFETY: We retain each fragment through both waits below.
-                let Some(frag) = (unsafe { cursor.take_next(len) }) else {
-                    break;
+            let table_lock = self.tables.write();
+            let Some((va, addr, _)) = self.find_leaf(start, end) else {
+                return (0, end);
+            };
+            first = va;
+            let base = first & !(LEAF_SPAN - 1);
+            let limit = end.min(base + LEAF_SPAN);
+            let mut table = None;
+            let pin = table_lock.as_atomic_mode_guard();
+            let prune_path = if start <= base && limit == base + LEAF_SPAN {
+                // An aligned, populated 2 MiB range contains exactly one L1.
+                let off = base % REGION;
+                let range = off..off + LEAF_SPAN;
+                table = self.subtree(first, false);
+                let mut cursor = CursorMut::new(table.as_ref().unwrap(), pin, &range, 3).unwrap();
+                // SAFETY: The detached table retains all leaf references
+                // through the shootdown and copy grace period below.
+                let Some(PageTableFrag::StrayPageTable {
+                    pt,
+                    num_frames,
+                    va,
+                    len,
+                }) = (unsafe { cursor.take_next(LEAF_SPAN) })
+                else {
+                    unreachable!()
                 };
-                match frag {
-                    PageTableFrag::Mapped { item, va } => {
-                        debug_assert!(range.contains(&va));
-                        leaves[count] = Some(item);
-                        count += 1;
+                debug_assert_eq!(va..va + len, range);
+                tables[0] = Some(pt);
+                count = num_frames;
+                next = limit;
+                true
+            } else {
+                // SAFETY: Removal holds the exclusive table lock. Drop
+                // this guard before pruning the path from the parent.
+                let mut leaf = unsafe { lock_leaf(addr, pin) };
+                let mut va = first;
+                while va < limit && count < leaves.len() {
+                    if va != first && matches!(read(addr, va, 1), PteScalar::Absent) {
+                        va += PAGE_SIZE;
+                        continue;
                     }
-                    PageTableFrag::StrayPageTable {
-                        pt,
-                        num_frames,
-                        va,
-                        len,
-                    } => {
-                        debug_assert_eq!(va..va + len, range);
-                        // A complete L1 still owns all of its mapped frames.
-                        tables[0] = Some(pt);
-                        count = num_frames;
-                        break;
+                    let mut entry = leaf.entry(pte_index::<Subtree>(va, 1));
+                    match entry.replace(PteState::Absent) {
+                        PteState::Mapped(item) => {
+                            leaves[count] = Some(item);
+                            count += 1;
+                        }
+                        PteState::Absent => {}
+                        PteState::PageTable(_) => unreachable!(),
                     }
+                    va += PAGE_SIZE;
                 }
-            }
-            next = offset + cursor.virt_addr();
-            drop(cursor);
-            if prune(&table.root, first, &pin, &mut tables) {
-                let root = self.root();
-                let old = slot(&root, first, 4).swap(0, Ordering::AcqRel);
-                assert_ne!(old, 0);
-                // SAFETY: The removed PML4 slot transfers its reference to
-                // the pending batch. The temporary table handle is separate.
-                tables[2] = Some(RcuDrop::new(unsafe { Node::from_raw(table.root.paddr()) }));
+                next = va;
+                leaf.nr_children() == 0
+            };
+            if prune_path {
+                let table = table.unwrap_or_else(|| self.subtree(first, false).unwrap());
+                if prune(&table.root, first, pin, &mut tables) {
+                    let root = self.root();
+                    let old = slot(&root, first, 4).swap(0, Ordering::AcqRel);
+                    assert_ne!(old, 0);
+                    // SAFETY: The removed PML4 slot transfers its reference to
+                    // the pending batch. The temporary table handle is separate.
+                    tables[2] = Some(RcuDrop::new(unsafe { Node::from_raw(table.root.paddr()) }));
+                }
             }
         }
         if tables.iter().any(Option::is_some) {
@@ -480,7 +523,7 @@ impl Backend {
         // The host has invalidated old translations and the guest copy
         // grace period has elapsed. Avoid allocating deferred callbacks.
         unsafe {
-            for leaf in leaves.into_iter().flatten() {
+            for leaf in leaves.into_iter().take(count).flatten() {
                 release(leaf);
             }
             for table in tables.into_iter().flatten() {
