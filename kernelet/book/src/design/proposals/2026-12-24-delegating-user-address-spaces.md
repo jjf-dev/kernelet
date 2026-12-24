@@ -97,17 +97,13 @@ Retaining the Linux VMA would require us to identify every operation that relies
 
 ## 4. Our method: An mm that looks empty to Linux’s memory manager
 
-**The proposal combines NO VMA with separate page table roots.** Linux's generic memory manager sees an mm with no user space. Both the VMA tree and the user half of the software page table root stay empty. Linux still uses the mm to select the hardware page table root and track which CPUs must discard cached translations. The kernelet owns the entire user range, including its gaps.
+**The proposal combines NO VMA with separate page table roots.** Linux's generic memory manager sees an mm with no user space. Both the VMA tree and the user half of the software page table root stay empty. Linux still uses the mm to select the hardware page table root and track which CPUs must discard cached translations.
 
-### Replacing the Linux VMA
+An empty VMA tree would normally leave the entire user range available for new Linux mappings. Here the kernelet owns that range, including the gaps between guest mappings. Linux therefore marks the mm as delegated before making it available to other tasks and rejects any attempt to add a user VMA.
 
-The Linux VMA currently reserves the address range, routes faults and gives Linux a way to edit mappings. Each responsibility needs a new owner.
+![Linux sees no user VMAs or user page table entries. The CPU reaches user frames through the hardware page table root. Asterinas manages user ranges and vOSTD edits the user page tables.](2026-12-24-delegating-user-address-spaces.svg)
 
-| Job of the current Linux VMA | Replacement |
-|---|---|
-| Reserve the entire user range | Linux marks the mm as delegated before publication and rejects all user VMA insertion, even in gaps between guest mappings. |
-| Route missing-page and write-protection faults | A fault hook delivers the hardware error to Asterinas for a range and permission check. |
-| Provide the range for Linux mapping operations | vOSTD installs, protects and removes mappings directly. Linux invalidates cached translations on request. |
+The blue arrows show how Linux and the CPU look up a user address. The green arrows show how Asterinas uses vOSTD to manage the user page tables.
 
 ### Ownership of user ranges and page table entries
 
@@ -116,10 +112,6 @@ The Linux VMA currently reserves the address range, routes faults and gives Linu
 **x86-64: the four levels of a page table.** The top-level table, the PML4, has 512 eight-byte entries. Each selects a 512 GiB region. For a 4 KiB page, Linux calls the next two tables the PUD and PMD. The last table holds PTEs naming individual frames.
 
 </div>
-
-![Linux sees no user VMAs or user page table entries. The CPU reaches user frames through the hardware page table root. Asterinas manages user ranges and vOSTD edits the user page tables.](2026-12-24-delegating-user-address-spaces.svg)
-
-The blue arrows show how Linux and the CPU look up a user address. The green arrows show how Asterinas uses vOSTD to manage the user page tables.
 
 **Ownership is per PML4 entry.** Linux maintains kernel entries 256–511 in both page table roots. vOSTD writes user entries 0–255 in the hardware page table root and attaches the PUDs itself. These entries span 128 TiB, subject to the [guest's address limits](../tenant-memory-on-linux-page-tables.md#creating-a-space). The extra page table root costs 4 KiB per mm. Each user mapping exists only once.
 
