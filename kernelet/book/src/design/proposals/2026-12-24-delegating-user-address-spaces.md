@@ -57,7 +57,7 @@ Suppose vOSTD detaches a page table just after a Linux reader follows the link t
 
 ## 3. Two views of the user page table
 
-**NO VMA gets the division of responsibility right.** The kernelet manages the process's user address space. Linux manages the kernel address space, switches between address spaces and invalidates cached translations across CPUs.
+Under NO VMA, the kernelet manages the process's user address space. Linux manages the kernel address space, switches between address spaces and invalidates cached translations across CPUs.
 
 The problem is the mismatch between Linux's VMA tree and its software view of the page table. The empty VMA tree says Linux manages no user ranges, yet Linux walkers can still follow links into the very tables vOSTD must update.
 
