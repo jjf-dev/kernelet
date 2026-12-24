@@ -115,7 +115,7 @@ The blue arrows show how Linux and the CPU look up a user address. The green arr
 
 **Ownership is per PML4 entry.** Linux maintains kernel entries 256–511 in both page table roots. vOSTD writes user entries 0–255 in the hardware page table root and attaches the PUDs itself. These entries span 128 TiB, subject to the [guest's address limits](../tenant-memory-on-linux-page-tables.md#creating-a-space). The extra page table root costs 4 KiB per mm. Each user mapping exists only once.
 
-### Binding the hardware page table root to the mm
+### Reusing Linux’s address space switching and TLB management
 
 **Creation.** Linux allocates both page table roots for the delegated mm. The [endovisor](../../endovisor/README.md) publishes the physical address of the hardware page table root and the space's generation in the [space record](../the-kernelet-abi.md#the-three-tables). Linux must prevent a native `fork` or `clone` from inheriting this binding.
 
@@ -169,7 +169,7 @@ On [forced termination](#normal-retirement-and-forced-termination), the host may
 
 **Yes. In the current x86-64 configuration, the carrier can run without Linux finding the guest's user mappings in `mm->pgd`.** A failed software lookup means Linux manages no mapping at that address. The CPU may still be able to access it.
 
-Linux can [switch address spaces and invalidate cached translations](#binding-the-hardware-page-table-root-to-the-mm) without looking up a user PTE. It [forwards user faults](#routing-user-page-faults-to-the-guest) to Asterinas, which checks the guest's own address ranges. Asterinas handles operations such as futex wakes that need to identify the underlying page. vOSTD and the endovisor are responsible for revoking guest mappings, even when Linux kills a carrier.
+Linux can [switch address spaces and invalidate cached translations](#reusing-linuxs-address-space-switching-and-tlb-management) without looking up a user PTE. It [forwards user faults](#routing-user-page-faults-to-the-guest) to Asterinas, which checks the guest's own address ranges. Asterinas handles operations such as futex wakes that need to identify the underlying page. vOSTD and the endovisor are responsible for revoking guest mappings, even when Linux kills a carrier.
 
 <details>
 <summary>Examples from thread exit, memory pressure and address space teardown</summary>
@@ -324,7 +324,7 @@ On [forced termination](../stopping-a-kernelet.md#eviction), a vCPU can still pu
 
 ### Changes to Linux memory management invariants
 
-For a delegated mm, Linux can no longer assume that `mm->pgd` identifies the page table root loaded into CR3 or that a missing software mapping means the CPU cannot access the page. Linux must [select the hardware page table root](#binding-the-hardware-page-table-root-to-the-mm) when loading or checking CR3. We must also check whether [services the carrier relies on](#52-can-a-carrier-run-correctly-when-linux-and-the-cpu-disagree-about-user-mappings) require both views to agree.
+For a delegated mm, Linux can no longer assume that `mm->pgd` identifies the page table root loaded into CR3 or that a missing software mapping means the CPU cannot access the page. Linux must [select the hardware page table root](#reusing-linuxs-address-space-switching-and-tlb-management) when loading or checking CR3. We must also check whether [services the carrier relies on](#52-can-a-carrier-run-correctly-when-linux-and-the-cpu-disagree-about-user-mappings) require both views to agree.
 
 **Separate page table roots make page table ownership easier to verify than [NO VMA alone](#concurrent-readers-complicate-page-table-reclamation).** With a single page table root, we must show that every Linux walker that can reach a guest table tolerates concurrent updates and finishes before vOSTD reclaims the table. With separate page table roots, every walk from `mm->pgd` for a user address stops at the top level. Only [paths that bypass `mm->pgd`](#51-how-can-we-ensure-that-linux-does-not-modify-the-guests-user-page-tables-during-delegation) need individual review for concurrent access to guest tables.
 
