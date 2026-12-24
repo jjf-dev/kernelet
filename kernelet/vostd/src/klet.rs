@@ -63,6 +63,7 @@ pub struct MemStats {
     pub grace_periods: u64,
     pub grace_waits: u64,
     /// vOSTD: ownership checks when resolving a host page to a sandbox frame.
+    /// Zero unless `track-owner-checks` is enabled. The checks always run.
     pub owner_checks: u64,
     /// vOSTD: dropped spaces pushed on the retire list, and drained from it.
     pub retired: u64,

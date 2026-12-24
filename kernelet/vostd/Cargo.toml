@@ -15,6 +15,7 @@ name = "ostd"
 path = "src/lib.rs"
 
 [features]
+track-owner-checks = []
 require-stable-tsc = []
 track-idle-calls = []
 test-syscall-frame = []

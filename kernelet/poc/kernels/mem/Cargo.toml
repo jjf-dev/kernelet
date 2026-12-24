@@ -15,7 +15,7 @@ path = "src/lib.rs"
 crate-type = ["staticlib"]
 
 [dependencies]
-ostd.workspace = true
+ostd = { workspace = true, features = ["track-owner-checks"] }
 align_ext.workspace = true
 
 [lints]
