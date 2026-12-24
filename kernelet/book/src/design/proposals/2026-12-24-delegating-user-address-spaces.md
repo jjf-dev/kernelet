@@ -22,7 +22,7 @@ Asterinas decides which user addresses a process may access, but Linux owns the 
 
 ### Design goals
 
-1. **Give the guest sole responsibility for user mappings.** Asterinas manages ranges, permissions and fault policy. vOSTD manages the user page tables. This division should eliminate duplicate work and the need to coordinate vOSTD's edits with concurrent Linux page-table walks.
+1. **Give the guest sole responsibility for user mappings.** Asterinas manages ranges, permissions and fault policy. vOSTD manages the user page tables. This division should eliminate duplicate work. A clear ownership boundary between Linux and the guest should let us verify vOSTD's updates without reasoning about concurrent Linux page-table walks.
 2. **Preserve the performance of user memory access and system calls.**
    - **Keep address translation in hardware.** Translating every user load and store in software would be prohibitively expensive. Without a second translation stage, the carrier's hardware page tables must map user addresses directly to host physical frames.
    - **Avoid extra page-table switches on entry and return.** A carrier should keep the same hardware page table root [across the user–kernel boundary](../into-user-mode-and-back.md) unless it changes address spaces. With CPU translation tags (PCID) disabled, two extra switches raised median LMbench `getppid()` latency in Kernelet from 90.95 ns to 256.65 ns (2.82×).
