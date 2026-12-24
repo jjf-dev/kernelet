@@ -6,7 +6,7 @@
 
 ## 1. Motivation
 
-Linux and Asterinas both manage user memory. Asterinas decides which addresses a process may access, yet each change to a mapping also goes through Linux's memory manager.
+Asterinas decides which user addresses a process may access, but Linux owns the page tables that enforce those decisions. Today vOSTD must [call the endovisor](../tenant-memory-on-linux-page-tables.md#the-four-edits) once per page to install mappings or change permissions.
 
 <div class="background">
 
@@ -14,7 +14,9 @@ Linux and Asterinas both manage user memory. Asterinas decides which addresses a
 
 </div>
 
-For each tenant address space, the endovisor creates [one Linux VMA covering the entire user range](../tenant-memory-on-linux-page-tables.md#creating-a-space), including the gaps between application mappings. Asterinas records the individual mappings in its own range tree (`Vmar`).
+Asterinas records each mapping and its permissions in its own range tree (`Vmar`). Linux has [one VMA covering the entire user range](../tenant-memory-on-linux-page-tables.md#creating-a-space), including the gaps between mappings. The endovisor takes Linux's address space lock and looks up that same VMA for each page it maps or protects. **The cost grows with the number of pages, even though the Linux VMA says nothing about individual guest mappings.**
+
+Letting vOSTD edit user page tables directly would avoid these calls. But as long as Linux can walk those tables, vOSTD must coordinate updates and reclamation with Linux readers. A design that requires extra page table switches on entry and return would slow down even system calls that never change a mapping.
 
 ### Design goals
 
