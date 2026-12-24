@@ -10,15 +10,11 @@ Linux and Asterinas both manage user memory. Asterinas decides which addresses a
 
 <div class="background">
 
-**Linux: ranges and translations.** A [carrier](../carriers.md) is the Linux task that runs a kernelet's virtual CPU (vCPU). Its active address space is described by a `struct mm_struct`, or **mm**. A virtual memory area (VMA) describes a range and its permissions. A page-table entry (PTE) records the translation and permissions currently installed for a page. A valid writable range can contain pages with no translation yet.
+**Linux: ranges and translations.** A [carrier](../carriers.md) is the Linux task that runs a kernelet's virtual CPU (vCPU). Its active address space is described by a `struct mm_struct`, or **mm**. A virtual memory area (VMA) describes a range and its permissions. A page-table entry (PTE) records the translation and permissions currently installed for a page.
 
 </div>
 
 For each tenant address space, the endovisor creates [one Linux VMA covering the entire user range](../tenant-memory-on-linux-page-tables.md#creating-a-space), including the gaps between application mappings. Asterinas records the individual mappings in its own range tree (`Vmar`).
-
-On the first write to an untouched page, Linux finds that VMA and forwards the fault to Asterinas. Asterinas [checks its own range tree](https://github.com/TongmingLAIC/kernelet/blob/9766562c5e84c2f08ab882ac20569923a659426a/kernel/core/src/vm/vmar/vmar_impls/page_fault.rs#L8-L25) and asks Linux to install the page, which requires another lookup of the same VMA.
-
-Letting vOSTD install the page directly would eliminate the second lookup. It would also make vOSTD responsible for any Linux readers still walking the table when it changes.
 
 ### Design goals
 
@@ -37,7 +33,7 @@ Letting vOSTD install the page directly would eliminate the second lookup. It wo
 
 Under **NO VMA**, the endovisor creates the mm without a Linux VMA and Linux routes user faults directly to the guest. Asterinas checks its own range tree, and vOSTD edits the user mappings in the page table shared by Linux and the CPU.
 
-This removes both Linux VMA lookups from the first write. After the write succeeds, Linux finds **no VMA for the address** but **a present PTE for the page**.
+Linux's VMA tree is empty, yet its page table still contains the guest's user mappings.
 
 ### Linux can still walk user page tables without a VMA
 
@@ -89,7 +85,7 @@ Linux can walk the software page table while the hardware page table root stays 
 
 ### Unmapping through the Linux VMA leaves the hardware mapping intact
 
-Suppose we use separate page table roots but keep the Linux VMA. A VMA can normally cover a page that has no translation yet. Here a walk from the software page table root still finds no translation after the carrier has written to the page.
+If we keep the Linux VMA, Linux still treats the range as its responsibility. Yet the software page table contains no entries for the mappings that Linux would need to revoke.
 
 The [current unmap service](../tenant-memory-on-linux-page-tables.md#the-four-edits) calls [`zap_vma_ptes()`](https://github.com/torvalds/linux/blob/v6.16/mm/memory.c#L1893-L1917) on the Linux VMA. The software walk finds nothing to clear. Even after a full translation-cache flush, the next user load follows the hardware page table and reaches the same frame.
 
@@ -99,7 +95,7 @@ Retaining the Linux VMA would require us to identify every operation that relies
 
 **The proposal combines NO VMA with separate page table roots.** Linux's generic memory manager sees an mm with no user space. Both the VMA tree and the user half of the software page table root stay empty. Linux still uses the mm to select the hardware page table root and track which CPUs must discard cached translations. The kernelet owns the entire user range, including its gaps.
 
-For the same resident 4 KiB user page, the four designs give these results.
+The four designs differ in what Linux and the CPU see for a mapped user address.
 
 | Design | Linux VMA lookup | Linux walk from `mm->pgd` | CPU translation |
 |---|---|---|---|
@@ -126,11 +122,9 @@ The Linux VMA currently reserves the address range, routes faults and gives Linu
 
 </div>
 
-Asterinas records a writable range in its `Vmar` starting at `0x80_0000_0000`, the first address covered by entry 1. When the process makes the last page read-only with `mprotect`, Asterinas splits the range. Linux's VMA tree stays empty. The diagram shows the first page after a successful write.
+![Linux sees no user VMAs or user page table entries. The CPU reaches user frames through the hardware page table root. Asterinas manages user ranges and vOSTD edits the user page tables.](2026-12-24-delegating-user-address-spaces.svg)
 
-![Asterinas keeps user ranges in Vmar. The Linux mm has no user VMAs. Entry 1 is empty in the software page table root. The CPU follows entry 1 in the hardware page table root to a user frame. Linux maintains kernel mappings and vOSTD manages user mappings.](2026-12-24-delegating-user-address-spaces.svg)
-
-The two blue paths follow the same address. Linux stops at entry 1 in the software page table root because it is empty. The CPU follows entry 1 in the hardware page table root to the frame. The green arrows show how the mapping got there. Asterinas checked the range and asked vOSTD to install the page.
+The blue arrows show how Linux and the CPU look up a user address. The green arrows show how Asterinas uses vOSTD to manage the user page tables.
 
 **Ownership is per PML4 entry.** Linux maintains kernel entries 256–511 in both page table roots. vOSTD writes user entries 0–255 in the hardware page table root and attaches the PUDs itself. These entries span 128 TiB, subject to the [guest's address limits](../tenant-memory-on-linux-page-tables.md#creating-a-space). The extra page table root costs 4 KiB per mm. Each user mapping exists only once.
 
@@ -144,9 +138,9 @@ Each delegated mm keeps one hardware page table root throughout its lifetime. Li
 
 **Invalidation.** Linux still tracks which CPUs have used the target mm and which translations they must discard. A backend that identifies the target by [the physical address of `mm->pgd`](https://github.com/torvalds/linux/blob/v6.16/arch/x86/hyperv/mmu.c#L81-L90) must use the hardware page table root's physical address or decline delegation.
 
-### Routing the first write fault to the guest
+### Routing user page faults to the guest
 
-Consider the first write in the diagram, before a translation exists for that page. A hook [before Linux looks for a VMA](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/fault.c#L1324-L1334) replaces the [VMA callbacks](../tenant-memory-on-linux-page-tables.md#faults). It records the hardware fault for the [resume hook](../into-user-mode-and-back.md#coming-back-by-an-exception) to deliver to Asterinas.
+A hook [before Linux looks for a VMA](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/fault.c#L1324-L1334) replaces the [VMA callbacks](../tenant-memory-on-linux-page-tables.md#faults). It records the hardware fault for the [resume hook](../into-user-mode-and-back.md#coming-back-by-an-exception) to deliver to Asterinas.
 
 *Proposed pseudocode for a user address. Kernel copies use Linux's fault recovery.*
 
@@ -166,8 +160,6 @@ when user_run returns the exception to Asterinas:
         mapping.resolve_fault(address, error, process.vm_space)
     retry_instruction_on_success()
 ```
-
-In the example, the first page passes both checks. Asterinas supplies a frame and calls `cursor.map`. A write to the read-only tail fails the permission check. A write in the gap fails the range lookup. Neither invalid write installs a page.
 
 ## 5. Safety of the delegated mm
 
@@ -190,7 +182,7 @@ On [forced termination](#normal-retirement-and-forced-termination), the host may
 
 **Yes. In the current x86-64 configuration, the carrier can run without Linux finding the guest's user mappings in `mm->pgd`.** A failed software lookup means Linux manages no mapping at that address. The CPU may still be able to access it.
 
-Linux can [switch address spaces and invalidate cached translations](#binding-the-hardware-page-table-root-to-the-mm) without looking up a user PTE. It [forwards user faults](#routing-the-first-write-fault-to-the-guest) to Asterinas, which checks the guest's own address ranges. Asterinas handles operations such as futex wakes that need to identify the underlying page. vOSTD and the endovisor are responsible for revoking guest mappings, even when Linux kills a carrier.
+Linux can [switch address spaces and invalidate cached translations](#binding-the-hardware-page-table-root-to-the-mm) without looking up a user PTE. It [forwards user faults](#routing-user-page-faults-to-the-guest) to Asterinas, which checks the guest's own address ranges. Asterinas handles operations such as futex wakes that need to identify the underlying page. vOSTD and the endovisor are responsible for revoking guest mappings, even when Linux kills a carrier.
 
 <details>
 <summary>Examples from thread exit, memory pressure and address space teardown</summary>
@@ -263,7 +255,7 @@ Today `klet_space_insert` in `endovisor/space.c` checks each frame against the s
 
 ### Concurrent installation of the first PUD
 
-The first mapping in the [example above](#ownership-of-user-ranges-and-page-table-entries) needs a PUD at entry 1 of the hardware page table root. Two vCPUs mapping different pages in that 512 GiB region can hold disjoint [range locks](../what-vostd-adds-on-top.md#the-range-lock) and still race to install the same PUD.
+Two vCPUs mapping different pages in the same 512 GiB region can hold disjoint [range locks](../what-vostd-adds-on-top.md#the-range-lock) and still race to install the same PUD.
 
 *Proposed pseudocode in vOSTD. The caller holds a live space reference and has checked the entire user range.*
 

@@ -1,6 +1,6 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="844" viewBox="0 0 960 844" role="img" aria-labelledby="title desc">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="796" viewBox="0 0 960 796" role="img" aria-labelledby="title desc">
   <title id="title">One delegated address space, two lookups of the same address</title>
-  <desc id="desc">Asterinas records a writable range and a read-only tail in Vmar, followed by a gap. Linux has no user VMAs. The software page table root at mm->pgd has empty user entries. Linux loads the hardware page table root into CR3. Both page table roots share the kernel tables. The CPU follows entry 1 in the hardware page table root to a user frame. vOSTD writes user entries 0 through 255 in the hardware page table root and manages the tables below those entries.</desc>
+  <desc id="desc">Linux keeps the VMA tree and the user entries of the software page table root empty. Both page table roots share the kernel tables. The CPU reaches user frames through the hardware page table root. Asterinas manages user ranges and permissions in Vmar. vOSTD maintains the user page tables.</desc>
   <defs>
     <style>
       text { font: 20px "DejaVu Sans", sans-serif; fill: #1b344c }
@@ -26,7 +26,7 @@
       <path fill="#00796d" d="M0 0L10 5 0 10Z"/>
     </marker>
   </defs>
-  <rect width="960" height="844" rx="14" fill="#f4f8fc"/>
+  <rect width="960" height="796" rx="14" fill="#f4f8fc"/>
   <g text-anchor="middle">
     <rect x="24" y="22" width="912" height="82" rx="10" class="card"/>
     <text x="480" y="54" class="heading">One Linux mm · no user VMAs</text>
@@ -59,8 +59,8 @@
     </g>
     <path class="lookup" d="M210 426V475"/>
     <path class="lookup" d="M750 426V475"/>
-    <text x="232" y="458" class="mono muted" text-anchor="start">Entry 1</text>
-    <text x="772" y="458" class="mono muted" text-anchor="start">Entry 1</text>
+    <text x="232" y="458" class="mono muted" text-anchor="start">User entry</text>
+    <text x="772" y="458" class="mono muted" text-anchor="start">User entry</text>
     <rect x="24" y="478" width="372" height="62" rx="9" class="card"/>
     <text x="210" y="517" class="label">Walk stops · no mapping</text>
     <rect x="564" y="478" width="372" height="62" rx="9" fill="#d7f2ed" stroke="#63aaa0" stroke-width="2"/>
@@ -71,19 +71,13 @@
     <rect x="24" y="577" width="372" height="83" rx="9" fill="#d7f2ed" stroke="#63aaa0" stroke-width="2"/>
     <text x="210" y="609" class="heading teal">vOSTD</text>
     <text x="210" y="638" class="small">Checks the frame and edits the tables</text>
-    <rect x="24" y="690" width="912" height="132" rx="9" fill="#fff" stroke="#63aaa0" stroke-width="2"/>
+    <rect x="24" y="690" width="912" height="84" rx="9" fill="#fff" stroke="#63aaa0" stroke-width="2"/>
     <path d="M210 690V664" fill="none" stroke="#00796d" stroke-width="3" marker-end="url(#edit)"/>
-    <text x="210" y="748" class="heading teal">Asterinas</text>
-    <text x="210" y="779" class="mono teal">cursor.map</text>
-    <path d="M396 702V810" stroke="#b1c3d5" stroke-width="2"/>
-    <text x="666" y="720" class="label">Vmar holds the process’s ranges</text>
-    <rect x="414" y="735" width="207" height="43" rx="4" class="guest"/>
-    <rect x="625" y="735" width="168" height="43" rx="4" fill="#e2edfb"/>
-    <rect x="798" y="736" width="118" height="41" rx="4" fill="#fff" stroke="#809bb4" stroke-width="2" stroke-dasharray="5 4"/>
-    <text x="518" y="763" class="small teal">Read and write</text>
-    <text x="709" y="763" class="small blue">Read only</text>
-    <text x="857" y="763" class="small muted">Gap</text>
-    <text x="666" y="806" class="small">Only the first range permits a write.</text>
+    <text x="210" y="722" class="heading teal">Asterinas</text>
+    <text x="210" y="752" class="small">Requests mapping changes</text>
+    <path d="M396 702V762" stroke="#b1c3d5" stroke-width="2"/>
+    <text x="666" y="722" class="heading teal">Vmar</text>
+    <text x="666" y="752" class="small">Records user ranges and permissions</text>
     <path class="write" d="M396 618H480V385H560"/>
     <path class="write" d="M480 509H560"/>
     <text x="493" y="553" class="small teal" text-anchor="start">writes</text>
