@@ -72,8 +72,6 @@ Linux assigns two page table roots to the same mm, one for each kind of walk.
 
 Linux can walk the software page table while the hardware page table root stays loaded. The carrier can therefore enter the kernelet and return to the same address space without switching page table roots.
 
-**Walks that bypass the software page table root.** The empty user entries in `mm->pgd` stop only walks that start there. For example, Linux [fault diagnostics](https://github.com/torvalds/linux/blob/v6.16/arch/x86/mm/fault.c#L350-L388) can start from CR3. Such paths must explicitly skip the guest's user tables so that vOSTD can reclaim them without waiting for Linux readers.
-
 ### Unmapping through the Linux VMA leaves the hardware mapping intact
 
 Suppose we use separate page table roots but keep the Linux VMA. A VMA can normally cover a page that has no translation yet. Here a walk from the software page table root still finds no translation after the carrier has written to the page.
