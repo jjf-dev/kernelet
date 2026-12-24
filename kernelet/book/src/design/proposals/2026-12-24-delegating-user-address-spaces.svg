@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="844" viewBox="0 0 960 844" role="img" aria-labelledby="title desc">
   <title id="title">One delegated address space, two lookups of the same address</title>
-  <desc id="desc">Asterinas records a writable range and a read-only tail in Vmar, followed by a gap. Linux has no user VMAs. The software page table root at mm->pgd has empty user entries. Linux loads the hardware page table root into CR3. Both roots share the kernel tables. The CPU follows entry 1 in the hardware page table root to a user frame. vOSTD writes user entries 0 through 255 in that root and the tables below them.</desc>
+  <desc id="desc">Asterinas records a writable range and a read-only tail in Vmar, followed by a gap. Linux has no user VMAs. The software page table root at mm->pgd has empty user entries. Linux loads the hardware page table root into CR3. Both page table roots share the kernel tables. The CPU follows entry 1 in the hardware page table root to a user frame. vOSTD writes user entries 0 through 255 in the hardware page table root and manages the tables below those entries.</desc>
   <defs>
     <style>
       text { font: 20px "DejaVu Sans", sans-serif; fill: #1b344c }
