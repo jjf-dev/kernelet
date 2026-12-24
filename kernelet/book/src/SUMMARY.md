@@ -22,7 +22,7 @@
 - [Virtual interrupts](design/virtual-interrupts.md)
 - [Sharing a processor politely](design/sharing-a-processor-politely.md)
 - [Stopping a kernelet](design/stopping-a-kernelet.md)
-- [Tenant memory on Linux's page tables](design/tenant-memory-on-linux-page-tables.md)
+- [Delegating tenant memory to vOSTD](design/tenant-memory-on-linux-page-tables.md)
 - [What vOSTD adds on top](design/what-vostd-adds-on-top.md)
 - [What it costs](design/what-it-costs.md)
 

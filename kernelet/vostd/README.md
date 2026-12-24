@@ -35,7 +35,7 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | `src/lib.rs` | the crate root; `kernelet_entry` (vCPU 0) and `vcpu_entry` (the others) | [Kernelet ABI], [Tasks and virtual CPUs] |
 | `src/abi.rs` | the image ABI: `BootArgs`, `Services`, `EntryTable`, `VcpuRec`, `SpaceRec`, `MemStats`, `kernelet_entry_table` | [Kernelet ABI] |
 | `src/vcpu.rs` | finding the vCPU record without a call (`vrec`), the upcall stub `klet_virq_entry` and `klet_virq_body`, idle, kick, `vcpu_on_spin`; `publish_stack_limit`, which tells the endovisor the bound of the current kernelet stack | [Two stacks], [Tasks and virtual CPUs], [Virtual interrupts], [Processor sharing] |
-| `src/klet.rs` | not OSTD API: the counters the tests read, and the test hook that makes `vm_map` sleep | [vOSTD memory management], [Measurements] |
+| `src/klet.rs` | not OSTD API: the counters the tests read, and the test hook that delays publication | [vOSTD memory management], [Measurements] |
 | `src/console.rs` | `println!`, line-buffered onto the `log_write` service | [Kernelet ABI] |
 | `src/panic.rs`, `src/panic_dispatch.rs` | OSTD's shared panic API and the dispatcher to the kernel's handler; abort stops the sandbox | [Stopping a kernelet] |
 | `src/power.rs` | `poweroff`: the `stop` service | [Stopping a kernelet] |
@@ -64,12 +64,12 @@ switch, vOSTD uses that bootstrap stack for virtual interrupt callbacks.
 | `src/task/scheduler/` | scheduler injection, `might_preempt`, `reschedule`, `vcpu_idle_loop`, the default FIFO scheduler, and OSTD's shared task scheduling information | [Tasks and virtual CPUs] |
 | `src/task/utils.rs` | task helper shared with OSTD | – |
 | `src/timer/mod.rs`, `src/timer/jiffies.rs` | tick callbacks, run by the TICK virtual interrupt; `Jiffies` computed from the clock | [Virtual interrupts] |
-| [`src/mm/mod.rs`](src/mm/README.md) | sandbox addresses (`Paddr`) in the fixed grant and host physical addresses (`HostPaddr`) in Linux page tables | [Kernelet ABI] |
+| [`src/mm/mod.rs`](src/mm/README.md) | sandbox addresses (`Paddr`) in the fixed grant and host physical addresses (`HostPaddr`) in hardware page tables | [Kernelet ABI] |
 | [`src/mm/frame/`](src/mm/frame/README.md) | grant layout, page metadata, frame ownership, allocation and accounting | [Kernelet ABI], [vOSTD memory management] |
 | [`src/mm/heap/`](src/mm/heap/README.md) | OSTD's Rust allocation dispatcher, slabs and heap slots backed by grant pages | [Kernelet ABI] |
 | `src/mm/backend.rs` | `Backend`: one Linux address space, and the `vm_*` services that change it | [Tenant memory] |
-| `src/mm/vm_space.rs` | `VmSpace`, `Cursor`, `CursorMut`; the range lock, the withheld set, the retire list | [Tenant memory], [vOSTD memory management] |
-| `src/mm/page_table.rs` | the lockless walk of a Linux page table through the direct map | [vOSTD memory management] |
+| `src/mm/vm_space.rs` | `VmSpace`, `Cursor`, `CursorMut`; range reservations and the retire list | [Tenant memory], [vOSTD memory management] |
+| [`src/mm/page_table/`](src/mm/page_table/README.md) | shared OSTD nodes, cursors, hardware entries and online table reclamation | [vOSTD memory management] |
 | `src/mm/io.rs` | `VmReader`, `VmWriter`: copies that walk the table chunk by chunk | [vOSTD memory management] |
 | `src/mm/rcu.rs` | the grace period before an unmapped frame is freed | [vOSTD memory management] |
 | `src/mm/tlb.rs` | `TlbFlusher`, dispatched as `vm_flush` | [vOSTD memory management] |

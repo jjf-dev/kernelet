@@ -22,7 +22,7 @@ its entry table. A carrier enters through a syscall or resume hook.
 Native x86-64 syscalls can use a dedicated assembly entry.
 A separate hook checks interrupts returning to guest kernel code.
 
-At the first carrier's arrival the endovisor maps the whole rounded `memory_initial` grant with `vmap()`. Each 4 KiB page has a 64-byte metadata slot in the grant's prefix. vOSTD manages the remaining pages for frames and heap allocations. The endovisor keeps a private array of Linux pages to validate both the page index and host physical address passed to `vm_map`. It also uses this array to release the entire grant after exit and last close, even when the guest ran no destructors.
+At the first carrier's arrival the endovisor maps the whole rounded `memory_initial` grant with `vmap()`. Each 4 KiB page has a 64-byte metadata slot in the grant's prefix. vOSTD manages the remaining pages for frames and heap allocations. vOSTD maps user frames and allocates lower page tables from this grant. The endovisor keeps a private array of Linux pages to release the entire grant after exit and last close, even when the guest ran no destructors.
 
 It depends on the patch (`../linux/patches`) and on nothing else that is not
 exported to modules, bar the one prototype it repeats for `flush_tlb_mm_range`.
@@ -44,10 +44,10 @@ Guest preemption guards and virtual IRQ masks cannot prevent this check.
 | parameter | default | what it does |
 |---|---|---|
 | `slice_extension` | 0 | allow Linux to grant [time slice extensions](../book/src/endovisor/carrier-scheduling.md) for guest guards and virtual interrupt dispatch |
-| `klet_test_hooks` | 0 | enable the carrier tests and the sleep hook for `vm_map` calls with `KLET_PROT_TEST_SLEEP` |
+| `klet_test_hooks` | 0 | enable the carrier tests and the `test_map_delay` service |
 | `klet_test_pause_carrier` | 0 | pause allocation after admission for the cgroup migration test when test hooks are enabled |
 | `klet_test_fail_carrier` | 0 | fail carrier allocation while test hooks are enabled |
-| `klet_test_sleep_ms` | 20 | how long such a `vm_map` sleeps, in milliseconds |
+| `klet_test_sleep_ms` | 20 | how long the test service sleeps, in milliseconds |
 
 ## Files
 
@@ -60,7 +60,7 @@ Guest preemption guards and virtual IRQ masks cannot prevent this check.
 | `image.c` | the PIE loader: ELF/program-header and relocation checks; shared physical code/read-only pages; per-sandbox mappings and private data; the relocated entry table; mapping teardown | [Endovisor UAPI], [Kernelet ABI] |
 | `sandbox.c` | `KLET_CREATE` and the table of sandboxes; the sandbox descriptor (`KLET_GET_VCPU_EXEC_FD`, `KLET_SET_CONSOLE`, `KLET_SET_LOG`, `KLET_KILL`, `read`, `write`, `poll`, `KLET_GET_STATS`, `release`); the exec descriptors' files; the start (`klet_sandbox_start`: the instance's image mapped, the grant, the boot arguments); the end (`klet_end`, `klet_sandbox_exited`) and automatic cleanup after exit and last close; the console and log rings and the work item that drains them | [Endovisor UAPI] |
 | `carrier.c` | carrier lifecycle, entry and return hooks, signal handling, registers, the kernelet-stack pool and its bound, `klet_sandbox_gone` (releases the tenant spaces and stack pool after the last carrier exits), the service table, `klet_svc_body`, output, `user_run`, idle, kick, floating-point services, termination and service cost measurement | [Carriers], [Two stacks], [User mode], [Tasks and virtual CPUs], [Processor sharing], [Stopping a kernelet] |
-| `space.c` | tenant memory: a `VmSpace` as a Linux address space with one PFN-mapped area; the area's fault handlers; `vm_create`, `vm_destroy`, `vm_activate`, `vm_map`, `vm_unmap`, `vm_protect`, `vm_flush`, `vm_wait`, `vm_wake`; adoption (`klet_space_adopt`) and `klet_leave_space` | [Tenant memory], [vOSTD memory management] |
+| `space.c` | tenant memory: a `VmSpace` as a delegated Linux address space, user fault dispatch, `vm_create`, `vm_destroy`, `vm_activate`, `vm_flush`, `vm_wait`, `vm_wake`; adoption (`klet_space_adopt`) and `klet_leave_space` | [Tenant memory], [vOSTD memory management] |
 | `watch.c` | the virtual clock | [Virtual interrupts] |
 | `irq_return.c` | termination, scheduling and virtual IRQ delivery on return to guest kernel code | [Virtual interrupts], [Processor sharing] |
 | `slice.c` | time slice grants, early returns and revocation | [Processor sharing] |

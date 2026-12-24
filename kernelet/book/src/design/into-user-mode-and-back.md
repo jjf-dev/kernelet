@@ -128,7 +128,8 @@ A guest thread uses the x86 FS base for thread-local storage and may also set it
 The raw context pairs `fs_base` and `gs_base` with their selectors, `fsindex` and `gsindex`.
 When loading a user context, the endovisor validates its selectors and bases before installing the selected thread's TLS.
 If the same thread returns with its bases still live, the carrier can reuse them directly.
-On a fault, interrupt or full syscall entry, it reads the live hardware values back into the thread’s context.
+An eligible user page fault can keep the TLS bases live just like a fast syscall. The endovisor still snapshots the full general register set before delivering the exception.
+On other faults, interrupts and full syscall entry, the endovisor reads the live hardware values back into the thread’s context.
 This captures changes made directly by userspace with `WRFSBASE` or `WRGSBASE`.
 
 With FSGSBASE and null selectors on both sides, Linux preserves the user bases across scheduling.

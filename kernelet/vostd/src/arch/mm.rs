@@ -4,6 +4,26 @@
 
 use core::sync::atomic::Ordering;
 
+#[path = "entry.rs"]
+mod entry;
+pub(crate) use entry::PageTableEntry;
+
+// The host owns PAT. The endovisor verifies write-back at indices 0 and 4.
+mod pat {
+    use super::entry::PteFlags;
+    use crate::mm::CachePolicy;
+
+    pub(super) fn flags_to_cache_policy(flags: PteFlags) -> CachePolicy {
+        assert!(!flags.intersects(PteFlags::NO_CACHE | PteFlags::WRITE_THROUGH));
+        CachePolicy::Writeback
+    }
+
+    pub(super) fn cache_policy_to_flags(cache: CachePolicy) -> PteFlags {
+        assert_eq!(cache, CachePolicy::Writeback);
+        PteFlags::empty()
+    }
+}
+
 use crate::{
     abi,
     mm::{HostPaddr, PagingConstsTrait, PagingLevel},

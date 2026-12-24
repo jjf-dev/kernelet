@@ -82,3 +82,5 @@ The compatibility patches target the x86-64 build.
 - `6.16-mm-cid.patch` keeps the MM CID helpers inside the 6.16 scheduler header guard after patch 24.
 - `6.16-timer.patch` connects the v2 ABI fixes to the 6.16 timer code.
   This kernel programs timers immediately, so the wrapper needs no deferred rearm operation.
+
+`0007-delegated-mm.patch` keeps the carrier's VMA tree and software user page table empty. Linux stores a second page table root in `mm->context.delegated_root`, registers it for kernel mapping updates and selects it when loading or checking CR3. Only vOSTD publishes user entries there. The patch routes user faults to the carrier before VMA lookup, excludes direct diagnostic walks, rejects address-space inheritance and frees both top-level pages at final mm release.

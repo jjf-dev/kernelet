@@ -3,7 +3,7 @@
 //! Kernelet's instrumentation and its one test hook. **Not OSTD API**: no
 //! kernel proper of the Asterinas tree calls anything here, and the 100-line
 //! kernel does not. The memory test kernel (`mem/`) uses it to take counter
-//! deltas around a test, and to make `vm_map` sleep in the host so that the
+//! deltas around a test, and to delay a cursor in the host so that the
 //! range lock's slow path is exercised.
 
 use core::sync::atomic::Ordering;
@@ -39,14 +39,12 @@ pub fn on_irq_stack() -> bool {
 /// `struct klet_mem_stats`), plus vOSTD's own.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MemStats {
-    /// Calls of the area's `fault`.
+    /// User faults other than write protection.
     pub faults: u64,
-    /// Calls of the area's `pfn_mkwrite`.
+    /// User write protection faults.
     pub mkwrites: u64,
     /// Faults recorded for the kernel proper as a tenant exception.
     pub reported: u64,
-    /// Kernel-mode faults answered with SIGBUS.
-    pub kernel_faults: u64,
     pub maps: u64,
     pub unmaps: u64,
     pub unmapped: u64,
@@ -69,9 +67,6 @@ pub struct MemStats {
     /// vOSTD: dropped spaces pushed on the retire list, and drained from it.
     pub retired: u64,
     pub drained: u64,
-    /// vOSTD: pages moved into and out of the withheld set.
-    pub withheld_in: u64,
-    pub withheld_out: u64,
     /// vOSTD: frames of the grant allocated now.
     pub frames_in_use: u64,
 }
@@ -86,7 +81,6 @@ impl MemStats {
             faults,
             mkwrites,
             reported,
-            kernel_faults,
             maps,
             unmaps,
             unmapped,
@@ -104,9 +98,7 @@ impl MemStats {
             grace_waits,
             owner_checks,
             retired,
-            drained,
-            withheld_in,
-            withheld_out
+            drained
         )
     }
 }
@@ -119,12 +111,6 @@ pub fn mem_stats() -> MemStats {
         m.faults = r(&h.faults);
         m.mkwrites = r(&h.mkwrites);
         m.reported = r(&h.reported);
-        m.kernel_faults = r(&h.kernel_faults);
-        m.maps = r(&h.maps);
-        m.unmaps = r(&h.unmaps);
-        m.unmapped = r(&h.unmapped);
-        m.protects = r(&h.protects);
-        m.protected = r(&h.protected);
         m.flushes = r(&h.flushes);
         m.flush_alls = r(&h.flush_alls);
         m.waits = r(&h.waits);
@@ -133,6 +119,11 @@ pub fn mem_stats() -> MemStats {
         m.spaces = r(&h.spaces);
     }
     let l = |a: &core::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+    m.maps = l(&vm_space::MAPS);
+    m.unmaps = l(&vm_space::UNMAPS);
+    m.unmapped = l(&vm_space::UNMAPPED);
+    m.protects = l(&vm_space::PROTECTS);
+    m.protected = m.protects;
     m.lock_cas_retries = l(&vm_space::LOCK_CAS_RETRIES);
     m.lock_waits = l(&vm_space::LOCK_WAITS);
     m.grace_periods = l(&rcu::GRACE_PERIODS);
@@ -140,13 +131,11 @@ pub fn mem_stats() -> MemStats {
     m.owner_checks = l(&frame::meta::OWNER_CHECKS);
     m.retired = l(&vm_space::RETIRED);
     m.drained = l(&vm_space::DRAINED);
-    m.withheld_in = l(&vm_space::WITHHELD_IN);
-    m.withheld_out = l(&vm_space::WITHHELD_OUT);
     m.frames_in_use = frame::allocator::frames_in_use() as u64;
     m
 }
 
-/// The contended-cursor test: every `vm_map` sleeps in the host for
+/// The contended-cursor test: each map sleeps in the host for
 /// `klet_test_sleep_ms` (needs the endovisor loaded with `klet_test_hooks=1`).
 pub fn set_map_test_sleep(on: bool) {
     vm_space::MAP_TEST_SLEEP.store(on, Ordering::Relaxed);

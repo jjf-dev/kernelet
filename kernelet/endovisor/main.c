@@ -48,6 +48,7 @@
 #include <asm/cpufeature.h>
 #include <asm/current.h>
 #include <asm/io.h>
+#include <asm/msr.h>
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include <asm/tsc.h>
@@ -64,22 +65,15 @@ struct klet_inst *klet_sandboxes[KLET_MAX_SANDBOXES];
 
 static struct linux_binfmt klet_format;
 
-/*
- * The test hook, off by default and no part of the design. With
- * klet_test_hooks=1, a vm_map whose protection carries KLET_PROT_TEST_SLEEP
- * sleeps klet_test_sleep_ms in Linux, standing in for direct reclaim inside a
- * page-table allocation, so that the contended-cursor test has a holder that
- * sleeps inside vm_map and a second cursor has to take the range lock's slow
- * path.
- */
+// The cursor contention test delays publication while holding a range lock.
 bool klet_test_hooks;
 module_param(klet_test_hooks, bool, 0444);
 MODULE_PARM_DESC(klet_test_hooks,
-		 "enable the carrier and vm_map test hooks (default off)");
+		 "enable the carrier and cursor test hooks (default off)");
 unsigned int klet_test_sleep_ms = 20;
 module_param(klet_test_sleep_ms, uint, 0444);
 MODULE_PARM_DESC(klet_test_sleep_ms,
-		 "how long a test-flagged vm_map sleeps (default 20 ms)");
+		 "how long a test cursor sleeps (default 20 ms)");
 
 /* ------------------------------------------------------------------ */
 /* The carrier lifeline                                               */
@@ -522,6 +516,7 @@ static struct miscdevice klet_misc = {
 
 static int __init klet_init(void)
 {
+	u64 pat;
 	int err;
 
 	// The return hook needs Linux's interrupt preemption machinery,
@@ -536,6 +531,21 @@ static int __init klet_init(void)
 	pr_err("kernelet: refusing to load: this kernel emulates the vsyscall page (CONFIG_X86_VSYSCALL_EMULATION=y), through which a tenant could have Linux run a system call without passing the syscall hook; build Linux with it off\n");
 	return -EINVAL;
 #endif
+
+	// Reject incompatible machines before an image can start a carrier.
+	if (!kernelet_delegation_supported()) {
+		pr_err("kernelet: delegated mm requires supported four-level x86 paging with NX, no PTI and no memory encryption\n");
+		return -EOPNOTSUPP;
+	}
+
+	// OSTD uses the PAT bit on 4 KiB leaves as a validity marker.
+	// Both the host direct map and those leaves must select write-back.
+	if (!boot_cpu_has(X86_FEATURE_PAT) ||
+	    rdmsrq_safe(MSR_IA32_CR_PAT, &pat) || (pat & 0xff) != 6 ||
+	    ((pat >> 32) & 0xff) != 6) {
+		pr_err("kernelet: PAT entries 0 and 4 must be write-back\n");
+		return -EOPNOTSUPP;
+	}
 
 	// User code can execute WRPKRU without entering the guest kernel.
 	// Linux still reports PKU hardware support when booted with nopku.
@@ -555,12 +565,6 @@ static int __init klet_init(void)
 	if (!klet_wq)
 		return -ENOMEM;
 
-	err = klet_space_fs_init();
-	if (err) {
-		destroy_workqueue(klet_wq);
-		return err;
-	}
-
 	klet_evict_init();
 	klet_watch_init();
 	klet_sched_init();
@@ -571,7 +575,6 @@ static int __init klet_init(void)
 		klet_sched_exit();
 		klet_watch_exit();
 		klet_evict_exit();
-		klet_space_fs_exit();
 		destroy_workqueue(klet_wq);
 		return err;
 	}
@@ -594,7 +597,6 @@ static void __exit klet_exit(void)
 	klet_watch_exit();
 	klet_evict_exit();
 	klet_sched_exit();
-	klet_space_fs_exit();
 
 	for (i = 0; i < KLET_MAX_SANDBOXES; i++)
 		if (klet_sandboxes[i])
@@ -626,15 +628,9 @@ static void __exit klet_exit(void)
 	{
 		struct klet_mem_stats *m = &t->mem;
 
-		pr_info("kernelet: MEMSTATS faults=%lld mkwrites=%lld reported=%lld kernel_faults=%lld maps=%lld unmaps=%lld unmapped=%lld protects=%lld protected=%lld flushes=%lld flush_alls=%lld waits=%lld wait_sleeps=%lld wakes=%lld spaces=%lld\n",
+		pr_info("kernelet: MEMSTATS faults=%lld mkwrites=%lld reported=%lld flushes=%lld flush_alls=%lld waits=%lld wait_sleeps=%lld wakes=%lld spaces=%lld\n",
 			atomic64_read(&m->faults), atomic64_read(&m->mkwrites),
-			atomic64_read(&m->reported),
-			atomic64_read(&m->kernel_faults),
-			atomic64_read(&m->maps), atomic64_read(&m->unmaps),
-			atomic64_read(&m->unmapped),
-			atomic64_read(&m->protects),
-			atomic64_read(&m->protected_),
-			atomic64_read(&m->flushes),
+			atomic64_read(&m->reported), atomic64_read(&m->flushes),
 			atomic64_read(&m->flush_alls), atomic64_read(&m->waits),
 			atomic64_read(&m->wait_sleeps),
 			atomic64_read(&m->wakes), atomic64_read(&m->spaces));

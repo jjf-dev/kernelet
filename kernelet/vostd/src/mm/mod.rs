@@ -9,6 +9,7 @@ pub mod frame;
 pub mod heap;
 pub mod io;
 pub(crate) mod page_prop;
+use page_prop::PageTableFlags;
 pub(crate) mod page_table;
 pub(crate) mod rcu;
 pub mod tlb;
@@ -54,11 +55,7 @@ pub fn is_in_user_space(vaddr: Vaddr, len: usize) -> bool {
 /// The level of a page table node or a frame.
 pub type PagingLevel = u8;
 
-/// A minimal set of constants that determines the paging system.
-///
-/// Only `BASE_PAGE_SIZE` is read here; the rest are the shape real OSTD gives
-/// the trait, and the page-table walk hard-codes the four-level x86-64 one.
-#[allow(dead_code)]
+/// The paging geometry used by the OSTD cursor and hardware walks.
 pub(crate) trait PagingConstsTrait: Clone + Debug + Send + Sync + 'static {
     /// The smallest page size.
     const BASE_PAGE_SIZE: usize;
@@ -76,6 +73,16 @@ pub(crate) trait PagingConstsTrait: Clone + Debug + Send + Sync + 'static {
 
 /// The page size.
 pub const PAGE_SIZE: usize = PagingConsts::BASE_PAGE_SIZE;
+
+/// The page size at a given level.
+pub(crate) const fn page_size<C: PagingConstsTrait>(level: PagingLevel) -> usize {
+    C::BASE_PAGE_SIZE << (nr_subpage_per_huge::<C>().ilog2() as usize * (level as usize - 1))
+}
+
+/// The number of sub pages in a huge page.
+pub(crate) const fn nr_subpage_per_huge<C: PagingConstsTrait>() -> usize {
+    C::BASE_PAGE_SIZE / C::PTE_SIZE
+}
 
 /// Addresses in a device's address space.
 pub type Daddr = usize;

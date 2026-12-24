@@ -24,6 +24,8 @@
 )]
 
 extern crate alloc;
+#[macro_use]
+extern crate ostd_pod;
 
 macro_rules! __log_prefix {
     () => {

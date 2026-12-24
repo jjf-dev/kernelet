@@ -522,14 +522,14 @@ check-mem-log:
 
 # E2, E3, E4 and E10: mapped pages need no Linux fault, one fault maps a
 # fault-around window, a protection change keeps the entries, a map under a
-# preemption guard is legal, and PROT_NONE goes through the withheld set.
+# preemption guard is legal, and PROT_NONE retains its leaf.
 mem-func:
 	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=func" MEM_LOG=func
 	@grep -qF 'MEM-CHECK ok IRQ replaces the active space under a preemption guard' $(MEM_LOGDIR)/func.log
 	@grep -qF 'MEM-CHECK ok shared grant exhaustion and recovery' $(MEM_LOGDIR)/func.log
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=func
 
-# E5: Linux sleeps during vm_map while the guest task retains its spin lock.
+# E5: Linux sleeps before publication while the guest task retains its spin lock.
 mem-r2:
 	$(SUITE_MAKE) mem-boot MEM_ARGS="mode=r2" MEM_LOG=r2 MEM_MODPARAMS="klet_test_hooks=1 klet_test_sleep_ms=20"
 	@$(SUITE_MAKE) --no-print-directory check-mem-r2
@@ -539,7 +539,7 @@ check-mem-r2:
 	@$(SUITE_MAKE) --no-print-directory check-mem-log MEM_LOG=r2
 
 # E8 and E11 on two virtual CPUs: lockless copies against concurrent unmaps,
-# a contended cursor whose holder sleeps in vm_map (the test hook), and a
+# a contended cursor whose holder sleeps before publication (the test hook), and a
 # process that exits under a copy into its memory.
 mem-conc:
 	$(SUITE_MAKE) mem-boot MEM_VCPUS=2 MEM_ARGS="mode=conc dur=3000" \
@@ -869,7 +869,7 @@ check-probe-seccomp:
 	exit $$rc
 
 # uapi-check's checks, every one of which must pass (poc/tests/hello/uapi-check.c).
-UAPI_CHECKS := 142
+UAPI_CHECKS := 143
 # The probe ended by KLET_KILL: the sandbox is marked dying first, so the
 # return hook and the eviction sweep can both catch the spinning carrier.
 check-probe-klet-kill:

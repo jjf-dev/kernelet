@@ -57,7 +57,7 @@ The extra task repeatedly holds a guest preemption guard for 10 ms. Linux can st
 
 ## Memory
 
-The memory test kernel (`make -C poc mem-perf`) runs a tenant program that times each access with the cycle counter. These Linux 6.12 measurements predate the current [grant check](tenant-memory-on-linux-page-tables.md#the-four-edits) and [batched unmap](what-vostd-adds-on-top.md#who-holds-the-frame).
+The memory test kernel (`make -C poc mem-perf`) times each access with the cycle counter. The numbers below describe the **earlier Linux 6.12 implementation**. It crossed into the host to edit each page. The [delegated implementation](tenant-memory-on-linux-page-tables.md#the-four-edits) edits leaves locally and [reclaims entire tables](what-vostd-adds-on-top.md#who-holds-the-frame), so these measurements serve only as a historical baseline.
 
 | | median | worst 99th percentile (cycles) |
 |---|---|---|

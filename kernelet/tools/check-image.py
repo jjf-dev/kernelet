@@ -21,10 +21,7 @@ KLET_BOOT_DEFER_TLS = 1 << 5
 KLET_BOOT_NO_PKU = 1 << 6
 KLET_BOOT_SYSCALL_FRAME = 1 << 7
 KLET_BOOT_FIXED_GRANT = 1 << 8
-KLET_BOOT_VM_REPLACE = 1 << 10
-KLET_BOOT_VM_COPY_BATCH = 1 << 11
-KLET_BOOT_VM_COLLECT = 1 << 12
-KLET_BOOT_VM_MAP_BATCH = 1 << 13
+KLET_BOOT_DELEGATED_MM = 1 << 9
 SUPPORTED_BOOT_REQUIREMENTS = (
     KLET_BOOT_STABLE_TSC
     | KLET_BOOT_FOUR_LEVEL_PT
@@ -35,10 +32,7 @@ SUPPORTED_BOOT_REQUIREMENTS = (
     | KLET_BOOT_NO_PKU
     | KLET_BOOT_SYSCALL_FRAME
     | KLET_BOOT_FIXED_GRANT
-    | KLET_BOOT_VM_REPLACE
-    | KLET_BOOT_VM_COPY_BATCH
-    | KLET_BOOT_VM_COLLECT
-    | KLET_BOOT_VM_MAP_BATCH
+    | KLET_BOOT_DELEGATED_MM
 )
 
 
@@ -95,6 +89,8 @@ def check(path):
         raise ValueError('image lacks the syscall frame contract')
     if not requirements & KLET_BOOT_FIXED_GRANT:
         raise ValueError('image lacks the fixed grant contract')
+    if not requirements & KLET_BOOT_DELEGATED_MM:
+        raise ValueError('image lacks the delegated address space contract')
     if not max_vcpus:
         raise ValueError('zero vCPU limit')
     if len(dynamic) != 1:

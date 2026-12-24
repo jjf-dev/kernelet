@@ -7,7 +7,7 @@
 //! reads beyond that API comes from `ostd::klet`, vOSTD's
 //! instrumentation: counter deltas around each test (Linux faults counted in
 //! the endovisor's fault handler, service calls, range-lock waits, grace
-//! periods) and the one test hook, which makes `vm_map` sleep in the host. One
+//! periods) and the one test hook, which delays publication in the host. One
 //! image serves every scenario; the sandbox's command line picks one with
 //! `mode=`:
 //!
@@ -15,7 +15,7 @@
 //!   whole fault-around window (E2), a protection change leaves the entries
 //!   present (E3), a map under a guest guard preserves the current task
 //!   (E4), and a page without read permission goes through
-//!   the withheld set and back (E10);
+//!   the native page table and back (E10);
 //! - `r2`: a host memory service sleeps under a guest spin lock without
 //!   switching guest tasks (E5);
 //! - `pressure`: the entries survive Linux's reclaim (E7);
@@ -33,12 +33,8 @@
 //!
 //! The E-numbers are the names the tests go by in the Makefile and the logs.
 //!
-//! Where the kernel proper does what the tree's kernel proper does, it does it
-//! the same way: fault-around maps the 64 KiB window under one cursor
-//! (`vm_mapping.rs:641-716`), fork is the tree's `cow_copy_pt` (child's cursor
-//! first, then the parent's; one `protect_next` and one child `map` per page;
-//! one `for_all` flush at the end), protection changes are `protect_next` loops
-//! followed by one flush.
+//! The tests mirror Asterinas's 64 KiB fault-around window, batched COW
+//! page-table copy, and one parent flush after the final fork range.
 
 #![no_std]
 #![deny(unsafe_code)]
@@ -61,9 +57,9 @@ use ostd::{
     cpu::{CpuId, PinCurrentCpu, num_cpus},
     klet::{self, MemStats},
     mm::{
-        CachePolicy, CursorMut, FallibleVmRead, FallibleVmWrite, FrameAllocOptions, HasPaddr,
-        HasSize, PAGE_SIZE, PageFlags, PageProperty, UFrame, Vaddr, VmIo, VmQueriedItem, VmReader,
-        VmSpace, VmWriter, frame::allocator, tlb::TlbFlushOp,
+        CachePolicy, FallibleVmRead, FallibleVmWrite, FrameAllocOptions, HasPaddr, HasSize,
+        PAGE_SIZE, PageFlags, PageProperty, UFrame, Vaddr, VmIo, VmQueriedItem, VmReader, VmSpace,
+        VmWriter, frame::allocator, tlb::TlbFlushOp,
     },
     power::{ExitCode, poweroff},
     prelude::*,
@@ -840,7 +836,12 @@ fn check_grant() {
 
     check_frame_references(&options);
     check_heap_growth(total);
-    check_unmap_at_exhaustion(&options, total);
+    // Exercise both bounded partial batches and whole-table removal.
+    check_unmap_at_exhaustion::<67>(&options, total, false);
+    check_unmap_at_exhaustion::<512>(&options, total, false);
+    check_unmap_at_exhaustion::<512>(&options, total, true);
+    check_sparse_subtrees();
+    check_cow_batches();
 }
 
 fn check_frame_references(options: &FrameAllocOptions) {
@@ -895,10 +896,13 @@ fn check_heap_growth(total: usize) {
     assert_eq!(allocator::frames_in_use(), before);
 }
 
-fn check_unmap_at_exhaustion(options: &FrameAllocOptions, total: usize) {
+fn check_unmap_at_exhaustion<const MAPPED: usize>(
+    options: &FrameAllocOptions,
+    total: usize,
+    individually: bool,
+) {
     // Leave more than one batch of frames reachable only through PTEs.
     // Unmapping them must still work when the heap cannot grow.
-    const MAPPED: usize = 67;
     let space = VmSpace::new();
     let mut held = Vec::with_capacity(total);
     map_frames(&space, REGION_A, &new_frames(MAPPED), rw());
@@ -910,18 +914,143 @@ fn check_unmap_at_exhaustion(options: &FrameAllocOptions, total: usize) {
     assert_eq!(full, before + held.len());
     let mut heap = Vec::<u8>::new();
     assert!(heap.try_reserve_exact(PAGE_SIZE).is_err());
-    assert_eq!(unmap_pages(&space, REGION_A, MAPPED), MAPPED);
-    assert_eq!(allocator::frames_in_use(), full - MAPPED);
+    let start = stats();
+    if individually {
+        for index in 0..MAPPED {
+            assert_eq!(unmap_pages(&space, REGION_A + index * PAGE_SIZE, 1), 1);
+            if index + 1 < MAPPED {
+                assert_eq!(allocator::frames_in_use(), full - index - 1);
+            }
+        }
+    } else {
+        assert_eq!(unmap_pages(&space, REGION_A, MAPPED), MAPPED);
+    }
+    let delta = stats().since(&start);
+    // The last leaf releases the L1, PMD and PUD before VmSpace is dropped.
+    assert_eq!(delta.flush_alls, 1);
+    if individually {
+        assert_eq!(delta.unmaps, MAPPED as u64);
+        assert_eq!(delta.grace_periods, MAPPED as u64);
+    } else if MAPPED == 512 {
+        assert_eq!(delta.unmaps, 1);
+        assert_eq!(delta.grace_periods, 1);
+        assert_eq!(delta.flushes, 0);
+    }
+    assert_eq!(allocator::frames_in_use(), full - MAPPED - 3);
     heap.try_reserve_exact(PAGE_SIZE).unwrap();
     drop(heap);
     held.clear();
-    assert_eq!(allocator::frames_in_use(), before - MAPPED);
+    assert_eq!(allocator::frames_in_use(), before - MAPPED - 3);
     drop(held);
     expect(
         "shared grant exhaustion and recovery",
         full == total,
-        format_args!("in_use={full} usable={total}"),
+        format_args!("in_use={full} usable={total} pages={MAPPED} individually={individually}"),
     );
+}
+
+// Exercise the same sparse fault-around, fork, replacement and full teardown
+// operations that Asterinas uses. The batch straddles two L1 tables.
+fn check_cow_batches() {
+    let parent = VmSpace::new();
+    let child = VmSpace::new();
+    let before = allocator::frames_in_use();
+    let start = REGION_A - PAGE_SIZE;
+    let end = start + 4 * PAGE_SIZE;
+    let guard = disable_preempt();
+    let mut src = parent.cursor_mut(&guard, &(start..end)).unwrap();
+    let mut dst = child.cursor_mut(&guard, &(start..end)).unwrap();
+    let mut frames = new_frames(3);
+    let mut slots = [frames.pop(), None, frames.pop(), frames.pop()];
+    drop(frames);
+    assert_eq!(src.map_batch(&mut slots, rw()), 3);
+    assert!(slots.iter().all(Option::is_none));
+    src.jump(start).unwrap();
+    let mut occupied = [false; 4];
+    src.query_mapped(&mut occupied);
+    assert_eq!(occupied, [true, false, true, true]);
+    src.protect_next(PAGE_SIZE, |flags, _| flags.remove(PageFlags::RWX))
+        .unwrap();
+    let mut ranges = [(start..REGION_A, 0), (REGION_A..end, 0)];
+    assert!(dst.try_copy_cow_ranges_from(&mut src, &mut ranges));
+    assert_eq!((ranges[0].1, ranges[1].1), (1, 2));
+    src.flusher().issue_tlb_flush(TlbFlushOp::for_all());
+    src.flusher().dispatch_tlb_flush();
+    dst.query_mapped(&mut occupied);
+    assert_eq!(occupied, [true, false, true, true]);
+    assert!(
+        !dst.query()
+            .unwrap()
+            .1
+            .unwrap()
+            .prop()
+            .flags
+            .intersects(PageFlags::RWX)
+    );
+    let addr = REGION_A + PAGE_SIZE;
+    src.jump(addr).unwrap();
+    dst.jump(addr).unwrap();
+    let VmQueriedItem::MappedRam { frame, prop } = src.query().unwrap().1.unwrap();
+    assert!(!prop.flags.contains(PageFlags::W));
+    let VmQueriedItem::MappedRam {
+        frame: shared,
+        prop,
+    } = dst.query().unwrap().1.unwrap();
+    assert!(!prop.flags.contains(PageFlags::W));
+    assert_eq!(shared.paddr(), frame.paddr());
+    dst.replace_page(FrameAllocOptions::new().alloc_frame().unwrap().into(), rw());
+    dst.jump(addr).unwrap();
+    let VmQueriedItem::MappedRam {
+        frame: private,
+        prop,
+    } = dst.query().unwrap().1.unwrap();
+    assert!(prop.flags.contains(PageFlags::W));
+    assert_ne!(frame.paddr(), private.paddr());
+    drop(dst);
+    drop(src);
+    for space in [&child, &parent] {
+        let range = 0..ostd::mm::MAX_USERSPACE_VADDR;
+        let mut cursor = space.cursor_mut(&guard, &range).unwrap();
+        let stats_before = stats();
+        assert_eq!(cursor.unmap(range.len()), 3);
+        let delta = stats().since(&stats_before);
+        assert_eq!((delta.flush_alls, delta.grace_periods), (1, 1));
+        assert_eq!(cursor.unmap(0), 0);
+    }
+    assert_eq!(allocator::frames_in_use(), before);
+    println!("MEM-RESULT sparse COW and whole-space reclamation passed");
+}
+
+// Cross a PML4 boundary, then skip holes to the final user slot. All
+// three leaves start inaccessible and must remain visible to the cursor.
+fn check_sparse_subtrees() {
+    let boundary = 1usize << 39;
+    let last = ostd::mm::MAX_USERSPACE_VADDR - PAGE_SIZE;
+    let space = VmSpace::new();
+    let before = allocator::frames_in_use();
+    let none = PageProperty::new_user(PageFlags::empty(), CachePolicy::Writeback);
+    let first = boundary - PAGE_SIZE;
+    map_frames(&space, first, &new_frames(2), none);
+    map_frames(&space, last, &new_frames(1), none);
+    assert_eq!(allocator::frames_in_use(), before + 12);
+    {
+        let pin = disable_preempt();
+        let end = last + PAGE_SIZE;
+        let mut cursor = space.cursor(&pin, &(first..end)).unwrap();
+        for va in [first, boundary, last] {
+            assert_eq!(cursor.find_next(end - cursor.virt_addr()), Some(va));
+            let (_, item) = cursor.query().unwrap();
+            assert!(!item.unwrap().prop().flags.intersects(PageFlags::RWX));
+            if va != last {
+                cursor.jump(va + PAGE_SIZE).unwrap();
+            }
+        }
+    }
+    assert_eq!(unmap_pages(&space, first, 2), 2);
+    assert_eq!(allocator::frames_in_use(), before + 4);
+    assert_eq!(unmap_pages(&space, last, 1), 1);
+    assert_eq!(allocator::frames_in_use(), before);
+    println!("MEM-RESULT sparse user subtrees reclaimed");
 }
 
 /// The functional tests of tenant memory, in one tenant process.
@@ -1012,7 +1141,7 @@ fn func_main() {
         t.handled - h0
     );
     expect(
-        "E3: exactly one pfn_mkwrite report on the write",
+        "E3: exactly one write protection fault on the write",
         d.mkwrites == 1 && d.faults == 0 && d.reported == 1 && t.handled - h0 == 1,
         format_args!(
             "(mkwrites {}, faults {}, reported {})",
@@ -1023,7 +1152,7 @@ fn func_main() {
     unmap_pages(&t.space, REGION_P, 64);
     drop(frames);
 
-    // E4: map into a fresh 2 MiB region (Linux must allocate a page-table page)
+    // E4: map into a fresh 2 MiB region (vOSTD allocates a leaf table)
     // inside a disable_preempt() section.
     let f = new_frames(1);
     fill_frames(&f, 0x4040);
@@ -1057,7 +1186,7 @@ fn func_main() {
     unmap_pages(&t.space, REGION_Q, 1);
     drop(f);
 
-    // E10: PROT_NONE and back, through the withheld set.
+    // E10: PROT_NONE and back, through the native page table.
     let n = 512;
     let frames = new_frames(n);
     map_frames(&t.space, REGION_W, &frames, rw());
@@ -1066,6 +1195,13 @@ fn func_main() {
     let s0 = stats();
     let pr = protect_pages(&t.space, REGION_W, n, |f, _| *f -= PageFlags::RWX);
     let d_none = stats().since(&s0);
+    // A kernel alias must respect the inaccessible leaf too.
+    let mut bytes = [0u8; 4];
+    let mut reader = t.space.reader(REGION_W, bytes.len()).unwrap();
+    assert_eq!(
+        reader.read_fallible(&mut VmWriter::from(&mut bytes[..])),
+        Err((ostd::Error::PageFault, 0))
+    );
     t.policy = Policy::Signal;
     let s1 = stats();
     let got = t.run(CMD_READ_ONE, REGION_W + 5 * PAGE_SIZE, 0, 0, 0);
@@ -1078,34 +1214,34 @@ fn func_main() {
     let bad1 = t.run(CMD_CHECK, REGION_W, n, 0x1010, 0);
     let d_check = stats().since(&s3);
     println!(
-        "MEM-RESULT e10 pages={} before_mismatches={} to_none={} withheld_in={} vm_unmaps={} \
-         read_faults={} signals={} marker_ok={} back={} withheld_out={} maps={} after_mismatches={} check_faults={}",
+        "MEM-RESULT e10 pages={} before_mismatches={} to_none={} protect_none={} unmaps={} \
+         read_faults={} signals={} marker_ok={} back={} protect_back={} maps={} after_mismatches={} check_faults={}",
         n,
         bad0,
         pr,
-        d_none.withheld_in,
+        d_none.protects,
         d_none.unmaps,
         faults(&d_read),
         t.signals,
         got as usize == SIGNAL_MARKER,
         pr2,
-        d_back.withheld_out,
+        d_back.protects,
         d_back.maps,
         bad1,
         faults(&d_check)
     );
     expect(
-        "E10: PROT_NONE round trip through the withheld set, contents intact",
+        "E10: PROT_NONE round trip through the native page table, contents intact",
         bad0 == 0
             && pr == n
-            && d_none.withheld_in == n as u64
+            && d_none.protects == n as u64
             && t.signals == 1
             && got as usize == SIGNAL_MARKER
             && pr2 == n
-            && d_back.withheld_out == n as u64
+            && d_back.protects == n as u64
             && bad1 == 0
-            && d_none.unmaps == n as u64
-            && d_back.maps == n as u64
+            && d_none.unmaps == 0
+            && d_back.maps == 0
             && faults(&d_check) == 0,
         format_args!("(signals {}, mismatches {} then {})", t.signals, bad0, bad1),
     );
@@ -1294,31 +1430,6 @@ fn perf_main() {
 
 const BIG_PAGES: usize = 16384; // 64 MiB
 
-/// The tree's `cow_copy_pt` (`fork.rs:81-131` at `ab9a4cfdc`, its doc comment
-/// from 74), RAM only.
-fn cow_copy_pt(src: &mut CursorMut<'_>, dst: &mut CursorMut<'_>, size: usize) -> usize {
-    let start_va = src.virt_addr();
-    let end_va = start_va + size;
-    let mut remain = size;
-    let mut copied = 0;
-    let op = |flags: &mut PageFlags, _: &mut CachePolicy| *flags -= PageFlags::W;
-    while let Some(mapped_va) = src.find_next(remain) {
-        let (va, Some(item)) = src.query().unwrap() else {
-            panic!("found a mapped page but the query failed");
-        };
-        debug_assert_eq!(mapped_va, va.start);
-        let VmQueriedItem::MappedRam { frame, mut prop } = item;
-        let frame = (*frame).clone();
-        src.protect_next(end_va - mapped_va, op).unwrap();
-        dst.jump(mapped_va).unwrap();
-        op(&mut prop.flags, &mut prop.cache);
-        dst.map(frame, prop);
-        copied += 1;
-        remain = end_va - src.virt_addr();
-    }
-    copied
-}
-
 /// The tree's `fork` of a Vmar: per mapping, the child's cursor, then the
 /// parent's; one `for_all` flush after the last.
 fn fork(parent: &VmSpace, mappings: &[Range<Vaddr>]) -> (Arc<VmSpace>, usize) {
@@ -1330,7 +1441,7 @@ fn fork(parent: &VmSpace, mappings: &[Range<Vaddr>]) -> (Arc<VmSpace>, usize) {
         let mut cur_c = parent.cursor_mut(&guard, range).unwrap();
         cur_c.jump(range.start).unwrap();
         new_c.jump(range.start).unwrap();
-        copied += cow_copy_pt(&mut cur_c, &mut new_c, range.end - range.start);
+        copied += new_c.try_copy_cow_from(&mut cur_c, range.len()).unwrap();
         if k == mappings.len() - 1 {
             cur_c.flusher().issue_tlb_flush(TlbFlushOp::for_all());
             cur_c.flusher().dispatch_tlb_flush();
@@ -1555,6 +1666,28 @@ fn wait_phase(p: usize) {
     }
 }
 
+// Race publication and removal of two L1 tables under the same PUD.
+// Synchronize both peers before each round so the PML4 slot starts empty.
+fn race_subtree(space: &VmSpace, peer: usize) {
+    static ARRIVED: AtomicUsize = AtomicUsize::new(0);
+    let frame = new_frames(1);
+    let va = (1usize << 39) + peer * (1 << 21);
+    for round in 1..=128 {
+        ARRIVED.fetch_add(1, Ordering::AcqRel);
+        while ARRIVED.load(Ordering::Acquire) < round * 2 {
+            core::hint::spin_loop();
+        }
+        map_frames(space, va, &frame, rw());
+        {
+            let pin = disable_preempt();
+            let mut cursor = space.cursor(&pin, &(va..va + PAGE_SIZE)).unwrap();
+            let VmQueriedItem::MappedRam { frame: mapped, .. } = cursor.query().unwrap().1.unwrap();
+            assert_eq!(mapped.paddr(), frame[0].paddr());
+        }
+        assert_eq!(unmap_pages(space, va, 1), 1);
+    }
+}
+
 fn conc_spawn() {
     if num_cpus() < 2 {
         println!("MEM: conc needs two virtual CPUs");
@@ -1663,12 +1796,14 @@ fn release_remote_frames() {
 }
 
 /// Virtual CPU 0: maps and unmaps in a loop (E8.1), holds a cursor while
-/// sleeping in vm_map (E8.2), then exits a process under a copy (E11).
+/// sleeping before publication (E8.2), then exits a process under a copy (E11).
 fn conc_a() {
     check_remote_free();
+    REMOTE_READY.store(false, Ordering::Release);
     let dur = arg_u64("dur", 3000);
     let space = s_space();
     space.activate(&ostd::irq::disable_local());
+    race_subtree(&space, 0);
     let pool = new_frames(E8_PAGES);
     *POOL_SIG.lock() = pool.iter().map(|f| f.paddr()).collect();
     let mut generation = 1u64;
@@ -1704,7 +1839,7 @@ fn conc_a() {
         iters, d.maps, d.unmaps, d.grace_periods, d.grace_waits, d.owner_checks
     );
 
-    // E8.2: hold a mutable cursor while sleeping in vm_map.
+    // E8.2: hold a mutable cursor while sleeping before publication.
     PHASE.store(2, Ordering::Release);
     {
         let guard = disable_preempt();
@@ -1962,6 +2097,12 @@ fn conc_b() {
     let space = s_space();
     space.activate(&ostd::irq::disable_local());
     release_remote_frames();
+    // vCPU 0 still owns the exhausted grant while it verifies the last
+    // returned segment. Wait until it has finished and dropped its frames.
+    while REMOTE_READY.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    race_subtree(&space, 1);
 
     wait_phase(1);
     let pool: Vec<usize> = POOL_SIG.lock().clone();
@@ -2021,7 +2162,7 @@ fn conc_b() {
     while HOLD_T.load(Ordering::Acquire) == 0 {
         core::hint::spin_loop();
     }
-    spin_ms(5); // well inside the holder's first sleeping vm_map
+    spin_ms(5); // well inside the holder's first publication delay
     let s0 = stats();
     let sw0 = switches(0);
     let sw1 = switches(1);

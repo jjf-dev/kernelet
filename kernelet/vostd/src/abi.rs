@@ -50,10 +50,7 @@ const KLET_BOOT_DEFER_TLS: u32 = 1 << 5;
 const KLET_BOOT_NO_PKU: u32 = 1 << 6;
 const KLET_BOOT_SYSCALL_FRAME: u32 = 1 << 7;
 const KLET_BOOT_FIXED_GRANT: u32 = 1 << 8;
-const KLET_BOOT_VM_REPLACE: u32 = 1 << 10;
-const KLET_BOOT_VM_COPY_BATCH: u32 = 1 << 11;
-const KLET_BOOT_VM_COLLECT: u32 = 1 << 12;
-const KLET_BOOT_VM_MAP_BATCH: u32 = 1 << 13;
+const KLET_BOOT_DELEGATED_MM: u32 = 1 << 9;
 
 /// Only for vm_flush. No active space means there is nothing to flush.
 pub(crate) const KLET_SPACE_CURRENT: u64 = u64::MAX;
@@ -120,30 +117,13 @@ pub struct BootArgs {
     pub rng_seed: [u8; 32],
 }
 
-/// The vm_* services' errors, returned negated.
-pub const KLET_INVALID: i64 = 1;
-pub const KLET_NOT_OWNED: i64 = 2;
-pub const KLET_LIMIT: i64 = 3;
-pub const KLET_NOMEM: i64 = 5;
-pub const KLET_STATE: i64 = 6;
-
-/// What crosses for a protection: three bits and a cache policy. The endovisor
-/// builds the host's page-table bits from these; the kernelet never supplies
-/// page-table bits of its own.
-pub const KLET_PROT_READ: u32 = 1 << 0;
-pub const KLET_PROT_WRITE: u32 = 1 << 1;
-pub const KLET_PROT_EXEC: u32 = 1 << 2;
-/// The experiment hook: a `vm_map` with this bit sleeps in the host, when the
-/// endovisor was loaded with `klet_test_hooks=1`.
-pub const KLET_PROT_TEST_SLEEP: u32 = 1 << 31;
-
 /// The range lock's words per space.
 pub const SPACE_LOCK_WORDS: usize = 16;
 
 /// One space's shared record. Mirrors `struct klet_space_rec`.
 #[repr(C)]
 pub struct SpaceRec {
-    /// The physical address of the space's page-table root (Linux's `mm->pgd`).
+    /// The physical address of the space's hardware page table root.
     pub root_paddr: AtomicU64,
     /// Bumped by every `vm_create` of this slot.
     pub r#gen: AtomicU64,
@@ -162,12 +142,6 @@ pub struct MemStats {
     pub faults: AtomicU64,
     pub mkwrites: AtomicU64,
     pub reported: AtomicU64,
-    pub kernel_faults: AtomicU64,
-    pub maps: AtomicU64,
-    pub unmaps: AtomicU64,
-    pub unmapped: AtomicU64,
-    pub protects: AtomicU64,
-    pub protected: AtomicU64,
     pub flushes: AtomicU64,
     pub flush_alls: AtomicU64,
     pub waits: AtomicU64,
@@ -193,30 +167,15 @@ pub struct Services {
     /// `error_code` and `fault_addr` filled in), 2 for an interrupt of guest
     /// userspace, or 3 for one pending during guest kernel preparation.
     pub user_run: unsafe extern "C" fn() -> !,
-    /// Creates a Linux address space with its one area over the whole user
-    /// range. Returns the space id (> 0) or a negated error. Sleeps.
+    /// Creates a delegated Linux mm. Returns a positive id or a negated error. Sleeps.
     pub vm_create: unsafe extern "C" fn() -> i64,
     /// Drops the endovisor's reference on the space. Sleeps.
     pub vm_destroy: unsafe extern "C" fn(space: u64) -> i64,
     /// Records the vCPU's current space (0: none), which the carrier adopts on
     /// its way to user mode. Never sleeps.
     pub vm_activate: unsafe extern "C" fn(space: u64) -> i64,
-    /// Maps a data frame whose host physical address is `host_paddr`.
-    /// `page_index` counts from the grant base, including the reserved metadata pages.
-    /// Sleeps when a page-table page is needed.
-    pub vm_map: unsafe extern "C" fn(
-        space: u64,
-        va: u64,
-        host_paddr: u64,
-        prot: u32,
-        page_index: u64,
-    ) -> i64,
-    /// Clears every present entry of a range (clipped to the area) and flushes
-    /// it before returning. The count is vOSTD's own. Sleeps.
-    pub vm_unmap: unsafe extern "C" fn(space: u64, va: u64, len: u64) -> i64,
-    /// Rewrites one page's present entry in place; no flush. Sleeps (the
-    /// address-space lock).
-    pub vm_protect: unsafe extern "C" fn(space: u64, va: u64, prot: u32) -> i64,
+    /// Delays a cursor for contention tests only. May sleep.
+    pub test_map_delay: unsafe extern "C" fn(),
     /// Flushes a range (`len == u64::MAX`: everything) on every processor in
     /// the space's CPU mask, synchronously. Never sleeps.
     pub vm_flush: unsafe extern "C" fn(space: u64, va: u64, len: u64) -> i64,
@@ -261,40 +220,7 @@ pub struct Services {
     ///
     /// Returns the FS base and stores the GS base in [`VcpuRec::tls_gs`].
     pub(crate) tls_base: unsafe extern "C" fn() -> u64,
-    /// Copies parent PTEs to the child without flushing. Both cursors and
-    /// frame references stay held until return. Returns the installed prefix
-    /// or a negative error if no child PTE was installed. May sleep.
-    pub(crate) vm_copy_batch: unsafe extern "C" fn(u64, *const VmPage, u64, u64) -> i64,
-    /// Replaces a present special PTE after checking its old frame, then
-    /// returns zero. Errors leave the entry untouched. May sleep.
-    pub(crate) vm_replace: unsafe extern "C" fn(u64, u64, u64, u64, u32) -> i64,
-    /// Synchronously clears a bounded prefix of a whole space. The report
-    /// lasts until the next collection or destruction of this space.
-    pub(crate) vm_collect: unsafe extern "C" fn(u64) -> *const ZapReport,
-    /// Maps a sorted list of frames with uniform permissions. Returns the
-    /// installed prefix or a negative error if no PTE was installed. May sleep.
-    pub(crate) vm_map_batch: unsafe extern "C" fn(u64, *const VmPage, u64, u32) -> i64,
 }
-
-#[repr(C)]
-pub(crate) struct ZapReport {
-    pub(crate) count: usize,
-    pub(crate) more: usize,
-    pub(crate) pages: [usize; crate::mm::PAGE_SIZE / size_of::<usize>() - 2],
-}
-
-/// Maximum number of entries in one map or fork request.
-pub(crate) const VM_BATCH_MAX: usize = 60;
-
-/// One frame and its target address. Permissions are supplied separately for map and derived from the parent for fork.
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-pub(crate) struct VmPage {
-    pub va: u64,
-    pub page_index: u64,
-}
-
-const _: () = assert!(core::mem::size_of::<VmPage>() == 16);
 
 /// The kernelet functions the host may call.
 #[repr(C)]
@@ -420,10 +346,7 @@ pub static kernelet_entry_table: EntryTable = EntryTable {
         | KLET_BOOT_NO_PKU
         | KLET_BOOT_SYSCALL_FRAME
         | KLET_BOOT_FIXED_GRANT
-        | KLET_BOOT_VM_REPLACE
-        | KLET_BOOT_VM_COPY_BATCH
-        | KLET_BOOT_VM_COLLECT
-        | KLET_BOOT_VM_MAP_BATCH
+        | KLET_BOOT_DELEGATED_MM
         | if cfg!(feature = "require-stable-tsc") {
             KLET_BOOT_STABLE_TSC
         } else {

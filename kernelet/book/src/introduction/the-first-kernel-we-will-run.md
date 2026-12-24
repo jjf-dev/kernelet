@@ -216,7 +216,7 @@ Here is everything the hundred-line kernel needs, with what OSTD does on a machi
 | `Arc`, `vec!` (the heap) | a heap in the machine's RAM | allocate heap objects from pages of the sandbox's grant (*The kernelet ABI*) |
 | `unwrap`, `unimplemented!` (a panic) | prints and halts | print to the host and stop the sandbox (*The kernelet ABI*) |
 | `FrameAllocOptions`, `Segment`, `write_bytes` | allocates from the machine's RAM and writes through its own map of it | allocate frames from the same grant and write through its contiguous kernel mapping (*The kernelet ABI*) |
-| `VmSpace::new`, `cursor_mut`, `map` | writes a hardware page table the processor walks | ask Linux to put the page in a Linux page table (*Tenant memory on Linux's page tables*) |
+| `VmSpace::new`, `cursor_mut`, `map` | writes a hardware page table the processor walks | install the user leaf directly in the delegated table (*Delegating tenant memory to vOSTD*) |
 | `VmSpace::activate` | loads the page-table register | remember which address space this virtual CPU is in, and switch the carrier to its Linux address space (*Tenant memory on Linux's page tables*) |
 | `TaskOptions`, `Task::run`, `Task::current` | its own tasks, stacks and scheduler | OSTD's code, ported with small changes, on stacks the endovisor allocates for the kernelet's tasks (*Two stacks*; *Tasks and virtual CPUs*) |
 | `disable_preempt` | a per-processor count the scheduler checks | keep the count in the virtual CPU's record so only guest task switches are blocked (*Sharing a processor politely*) |

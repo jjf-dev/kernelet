@@ -78,6 +78,7 @@ enum {
 	KLET_BOOT_IRQ_STACK = 1U << 4,
 	KLET_BOOT_SYSCALL_FRAME = 1U << 7,
 	KLET_BOOT_FIXED_GRANT = 1U << 8,
+	KLET_BOOT_DELEGATED_MM = 1U << 9,
 };
 
 enum {
@@ -139,6 +140,7 @@ static void malformed_images(int sys_fd, const char *path)
 		OLD_STACK_ABI,
 		OLD_SYSCALL_FRAME_ABI,
 		OLD_GRANT_ABI,
+		OLD_MM_ABI,
 		WRITABLE_RELOCATIONS,
 		BAD_LOCAL_START,
 		BAD_LOCAL_ALIGN,
@@ -170,6 +172,7 @@ static void malformed_images(int sys_fd, const char *path)
 		"image without IRQ stack support",
 		"image without the syscall frame contract",
 		"image without the fixed grant contract",
+		"image without the delegated address space contract",
 		"writable relocation table",
 		"unaligned CPU-local template",
 		"invalid CPU-local alignment",
@@ -357,13 +360,15 @@ static void malformed_images(int sys_fd, const char *path)
 			break;
 		case OLD_STACK_ABI:
 		case OLD_SYSCALL_FRAME_ABI:
-		case OLD_GRANT_ABI: {
+		case OLD_GRANT_ABI:
+		case OLD_MM_ABI: {
 			// Clear one mandatory bit in the entry's boot requirements.
 			static const Elf64_Word masks[] = {
 				[OLD_STACK_ABI] = KLET_BOOT_IRQ_STACK,
 				[OLD_SYSCALL_FRAME_ABI] =
 					KLET_BOOT_SYSCALL_FRAME,
 				[OLD_GRANT_ABI] = KLET_BOOT_FIXED_GRANT,
+				[OLD_MM_ABI] = KLET_BOOT_DELEGATED_MM,
 			};
 			size_t entry = ph[writable].p_offset + eh->e_entry -
 				       ph[writable].p_vaddr;
