@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="796" viewBox="0 0 960 796" role="img" aria-labelledby="title desc">
+  <title id="title">One delegated address space, two lookups of the same address</title>
+  <desc id="desc">Linux keeps the VMA tree empty. The software page table root at mm-&gt;pgd has no user mappings. The hardware page table root at mm-&gt;context.delegated_root supplies the physical address for CR3. Both page table roots share the kernel tables. The CPU reaches user frames through the hardware page table root. Asterinas manages user ranges and permissions in Vmar. vOSTD maintains the user page tables.</desc>
+  <defs>
+    <style>
+      text { font: 20px "DejaVu Sans", sans-serif; fill: #1b344c }
+      .heading { font-size: 24px; font-weight: bold }
+      .label { font-size: 19px; font-weight: bold }
+      .mono { font: 20px "DejaVu Sans Mono", monospace }
+      .small { font-size: 18px }
+      .blue { fill: #1a5799 }
+      .teal { fill: #00685f }
+      .muted { fill: #435e77 }
+      .card { fill: white; stroke: #b1c3d5; stroke-width: 2 }
+      .host { fill: #e2edfb }
+      .guest { fill: #d7f2ed }
+      .lookup, .write, .shared { fill: none; stroke-width: 3; stroke-linejoin: round }
+      .lookup { stroke: #255e9e; marker-end: url(#arrow) }
+      .write { stroke: #00796d; stroke-dasharray: 8 5; marker-end: url(#edit) }
+      .shared { stroke: #738ba2; stroke-width: 2 }
+    </style>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path fill="#255e9e" d="M0 0L10 5 0 10Z"/>
+    </marker>
+    <marker id="edit" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path fill="#00796d" d="M0 0L10 5 0 10Z"/>
+    </marker>
+  </defs>
+  <rect width="960" height="796" rx="14" fill="#f4f8fc"/>
+  <g text-anchor="middle">
+    <rect x="24" y="22" width="912" height="89" rx="10" class="card"/>
+    <text x="480" y="55" class="heading">One Linux mm · no user VMAs</text>
+    <text x="210" y="91" class="mono blue">mm-&gt;pgd</text>
+    <text x="750" y="91" class="mono blue">mm-&gt;context.delegated_root</text>
+    <text x="210" y="146" class="heading blue">Linux software walk</text>
+    <text x="750" y="146" class="heading blue">Carrier’s hardware walk</text>
+    <text x="210" y="176" class="small muted">Uses the kernel virtual address</text>
+    <text x="750" y="176" class="small muted">Uses the physical address in CR3</text>
+    <path d="M210 188V221" class="lookup"/>
+    <path d="M750 188V221" class="lookup"/>
+    <g>
+      <rect class="card" x="24" y="224" width="372" height="202" rx="10"/>
+      <rect class="card" x="564" y="224" width="372" height="202" rx="10"/>
+      <text x="210" y="258" class="heading" style="font-size:22px">Software page table root</text>
+      <text x="750" y="258" class="heading" style="font-size:22px">Hardware page table root</text>
+      <rect x="25" y="275" width="370" height="65" class="host"/>
+      <rect x="565" y="275" width="370" height="65" class="host"/>
+      <path class="shared" d="M396 308H420M540 308H564"/>
+      <text x="480" y="302" class="small muted">Same</text>
+      <text x="480" y="325" class="small muted">tables</text>
+      <text x="210" y="301" class="label blue">256–511 · kernel</text>
+      <text x="750" y="301" class="label blue">256–511 · kernel</text>
+      <text x="210" y="327" class="small">Linux writes these entries</text>
+      <text x="750" y="327" class="small">Linux writes these entries</text>
+      <path class="guest" d="M565 345H935V416Q935 425 926 425H574Q565 425 565 416Z"/>
+      <text x="210" y="375" class="label">0–255 · user</text>
+      <text x="210" y="404" class="muted">All entries stay empty</text>
+      <text x="750" y="375" class="label teal">0–255 · user</text>
+      <text x="750" y="404" class="teal">vOSTD writes these entries</text>
+    </g>
+    <path class="lookup" d="M210 426V475"/>
+    <path class="lookup" d="M750 426V475"/>
+    <text x="232" y="458" class="mono muted" text-anchor="start">User entry</text>
+    <text x="772" y="458" class="mono muted" text-anchor="start">User entry</text>
+    <rect x="24" y="478" width="372" height="62" rx="9" class="card"/>
+    <text x="210" y="517" class="label">Walk stops · no mapping</text>
+    <rect x="564" y="478" width="372" height="62" rx="9" fill="#d7f2ed" stroke="#63aaa0" stroke-width="2"/>
+    <text x="750" y="517" class="mono teal">PUD → PMD → PTE</text>
+    <path class="lookup" d="M750 541V590"/>
+    <rect x="564" y="593" width="372" height="67" rx="9" class="card"/>
+    <text x="750" y="635" class="heading">4 KiB user frame</text>
+    <rect x="24" y="577" width="372" height="83" rx="9" fill="#d7f2ed" stroke="#63aaa0" stroke-width="2"/>
+    <text x="210" y="609" class="heading teal">vOSTD</text>
+    <text x="210" y="638" class="small">Checks the frame and edits the tables</text>
+    <rect x="24" y="690" width="912" height="84" rx="9" fill="#fff" stroke="#63aaa0" stroke-width="2"/>
+    <path d="M210 690V664" fill="none" stroke="#00796d" stroke-width="3" marker-end="url(#edit)"/>
+    <text x="210" y="722" class="heading teal">Asterinas</text>
+    <text x="210" y="752" class="small">Requests mapping changes</text>
+    <path d="M396 702V762" stroke="#b1c3d5" stroke-width="2"/>
+    <text x="666" y="722" class="heading teal">Vmar</text>
+    <text x="666" y="752" class="small">Records user ranges and permissions</text>
+    <path class="write" d="M396 618H480V385H560"/>
+    <path class="write" d="M480 509H560"/>
+    <text x="493" y="553" class="small teal" text-anchor="start">writes</text>
+  </g>
+</svg>
