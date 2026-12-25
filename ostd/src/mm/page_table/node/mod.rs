@@ -32,16 +32,15 @@ use core::{
     cell::SyncUnsafeCell,
     marker::PhantomData,
     ops::Deref,
-    sync::atomic::{AtomicU8, Ordering},
+    sync::atomic::{AtomicU8, AtomicUsize, Ordering},
 };
 
 pub(in crate::mm) use self::{
     entry::Entry,
     pte_state::{PteState, PteStateRef},
 };
-use super::{PageTableConfig, PteTrait, nr_subpage_per_huge};
+use super::{PageTableConfig, PteTrait, decode_table, nr_subpage_per_huge};
 use crate::{
-    irq::DisabledLocalIrqGuard,
     mm::{
         FrameAllocOptions, HasPaddr, Infallible, PagingConstsTrait, PagingLevel, VmReader,
         frame::{Frame, FrameRef, meta::AnyFrameMeta},
@@ -74,53 +73,6 @@ impl<C: PageTableConfig> PageTableNode<C> {
             .zeroed(true)
             .alloc_frame_with(meta)
             .expect("Failed to allocate a page table node")
-    }
-
-    /// Activates the page table assuming it is a root page table.
-    ///
-    /// Here we ensure not dropping an active page table by making a
-    /// processor a page table owner. When activating a page table, the
-    /// reference count of the last activated page table is decremented.
-    /// And that of the current page table is incremented.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that the page table to be activated has
-    /// proper mappings for the kernel and has the correct const parameters
-    /// matching the current CPU.
-    ///
-    /// # Panics
-    ///
-    /// Only top-level page tables can be activated using this function.
-    pub(super) unsafe fn activate(&self, _irq_guard: &DisabledLocalIrqGuard) {
-        use crate::arch::mm::{activate_page_table, current_page_table_paddr};
-
-        assert_eq!(self.level(), C::NR_LEVELS);
-
-        let last_activated_paddr = current_page_table_paddr();
-        if last_activated_paddr == self.paddr() {
-            return;
-        }
-
-        // SAFETY: The safety is upheld by the caller.
-        unsafe { activate_page_table(self.clone().into_raw()) };
-
-        // Restore and drop the last activated page table.
-        // SAFETY: The physical address is valid and points to a forgotten page table node.
-        // Local IRQs are disabled, so no other activation on this CPU can restore
-        // the same node between reading and replacing the active page table.
-        drop(unsafe { Self::from_raw(last_activated_paddr) });
-    }
-
-    /// Activates the (root) page table assuming it is the first activation.
-    ///
-    /// It will not try dropping the last activate page table. It is the same
-    /// with [`Self::activate()`] in other senses.
-    pub(super) unsafe fn first_activate(&self) {
-        use crate::arch::mm::activate_page_table;
-
-        // SAFETY: The safety is upheld by the caller.
-        unsafe { activate_page_table(self.clone().into_raw()) };
     }
 }
 
@@ -238,6 +190,35 @@ impl<'rcu, C: PageTableConfig> PageTableGuard<'rcu, C> {
         unsafe { store_pte(ptr.add(idx), pte, Ordering::Release) }
     }
 
+    /// Changes only the bits selected by a protection operation. Hardware
+    /// may have set accessed or dirty since the cursor read the entry.
+    ///
+    /// # Safety
+    ///
+    /// The index must be in bounds. Both values must describe the same
+    /// locked leaf, with only its properties changed.
+    unsafe fn update_leaf(&mut self, idx: usize, old: C::E, new: C::E) -> C::E {
+        debug_assert!(idx < nr_subpage_per_huge::<C>());
+        let ptr = paddr_to_vaddr(self.paddr()) as *mut C::E;
+        // SAFETY: The caller holds the node lock and provides a valid index.
+        // All accesses to this aligned, word-sized entry are atomic.
+        let entry = unsafe { AtomicUsize::from_ptr(ptr.add(idx).cast()) };
+        let mut observed = old.as_usize();
+        let changed = observed ^ new.as_usize();
+        loop {
+            let updated = (observed & !changed) | (new.as_usize() & changed);
+            match entry.compare_exchange_weak(
+                observed,
+                updated,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return C::E::from_usize(updated),
+                Err(actual) => observed = actual,
+            }
+        }
+    }
+
     /// Gets the mutable reference to the number of valid PTEs in the node.
     fn nr_children_mut(&mut self) -> &mut u16 {
         // SAFETY: The lock is held so we have an exclusive access.
@@ -318,7 +299,7 @@ unsafe impl<C: PageTableConfig> AnyFrameMeta for PageTablePageMeta<C> {
                 PteScalar::PageTable(child_pt_addr, _) => {
                     // SAFETY: The PTE points to a page table node. The ownership
                     // of the child is transferred to the child then dropped.
-                    drop(unsafe { PageTableNode::<C>::from_raw(child_pt_addr) });
+                    drop(unsafe { PageTableNode::<C>::from_raw(decode_table(child_pt_addr)) });
                 }
                 PteScalar::Mapped(pa, prop) => {
                     // SAFETY: The PTE points to a mapped item. The ownership

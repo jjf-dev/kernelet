@@ -65,11 +65,11 @@ The terminology used below is introduced in [Why a kernel of your own](introduct
 - [Virtual interrupts](design/virtual-interrupts.md) gives it a timer.
 - [Sharing a processor politely](design/sharing-a-processor-politely.md) explains how a spinning vCPU can help a preempted lock holder run again.
 - [Stopping a kernelet](design/stopping-a-kernelet.md) removes it, even when it will not cooperate.
-- [Tenant memory on Linux's page tables](design/tenant-memory-on-linux-page-tables.md) puts the tenant's memory in a Linux address space that the kernelet edits only by asking.
+- [Delegating tenant memory to vOSTD](design/tenant-memory-on-linux-page-tables.md) explains how Linux manages the hardware context while vOSTD owns the user mappings.
 - [What vOSTD adds on top](design/what-vostd-adds-on-top.md) is the bookkeeping that keeps that arrangement memory-safe, or *sound*, as introduced in [Why a kernel of your own](introduction/why-a-kernel-of-your-own.md#a-kernel-in-two-layers).
 - [What it costs](design/what-it-costs.md) gives the numbers.
 
-The design builds up to two questions. How can a tenant [use Linux's page tables](design/tenant-memory-on-linux-page-tables.md)? How does [vOSTD keep that arrangement sound](design/what-vostd-adds-on-top.md)?
+The design builds up to two questions. How can a tenant [use hardware translation inside a Linux address space](design/tenant-memory-on-linux-page-tables.md)? How does [vOSTD keep that arrangement sound](design/what-vostd-adds-on-top.md)?
 
 ## Conventions
 

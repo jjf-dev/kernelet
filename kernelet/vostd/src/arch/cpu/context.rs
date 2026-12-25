@@ -244,8 +244,8 @@ impl core::fmt::Debug for UserContext {
 /// The same shape as real OSTD's, with the variants vOSTD can
 /// produce. `PageFault` carries [`RawPageFaultInfo`] exactly as it does there;
 /// the one difference is where the address comes from. On bare metal OSTD reads
-/// CR2 in its own trap handler; here the endovisor has the address from Linux's
-/// `struct vm_fault` (or from the signal's `si_addr`) and passes it across the
+/// CR2 in its own trap handler. Here Linux supplies the address to the
+/// endovisor before looking for a VMA. The endovisor passes it across the
 /// image ABI in `ExtraState::fault_addr`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CpuException {

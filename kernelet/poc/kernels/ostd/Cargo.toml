@@ -13,6 +13,7 @@ kernelet-allocators = { path = "../../../allocators" }
 ostd = { package = "vostd", path = "../../../vostd" }
 
 [features]
+track-owner-checks = ["ostd/track-owner-checks"]
 track-idle-calls = ["ostd/track-idle-calls"]
 test-syscall-frame = ["ostd/test-syscall-frame"]
 

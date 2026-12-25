@@ -379,6 +379,7 @@ dependencies = [
 name = "vostd"
 version = "0.1.0"
 dependencies = [
+ "align_ext",
  "bitflags",
  "bitvec",
  "gimli 0.28.1",
@@ -389,6 +390,7 @@ dependencies = [
  "smallvec",
  "spin",
  "unwinding",
+ "zerocopy",
 ]
 
 [[package]]

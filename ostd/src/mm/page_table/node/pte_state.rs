@@ -10,7 +10,7 @@ use super::{PageTableNode, PageTableNodeRef, PteTrait};
 use crate::{
     mm::{
         HasPaddr, PageTableFlags, PagingLevel,
-        page_table::{PageTableConfig, PteScalar},
+        page_table::{PageTableConfig, PteScalar, decode_table, encode_table},
     },
     sync::RcuDrop,
 };
@@ -38,7 +38,10 @@ impl<C: PageTableConfig> PteState<C> {
                 let paddr = node.paddr();
                 let level = node.level();
                 let _ = ManuallyDrop::new(node);
-                C::E::from_repr(&PteScalar::PageTable(paddr, PageTableFlags::empty()), level)
+                C::E::from_repr(
+                    &PteScalar::PageTable(encode_table(paddr), PageTableFlags::empty()),
+                    level,
+                )
             }
             PteState::Mapped(item) => {
                 // SAFETY: The item will not be dropped when called with
@@ -69,7 +72,7 @@ impl<C: PageTableConfig> PteState<C> {
             PteScalar::PageTable(paddr, _) => {
                 // SAFETY: The caller ensures that this node was created by
                 // `into_pte`, so that restoring the forgotten reference is safe.
-                let node = unsafe { PageTableNode::from_raw(paddr) };
+                let node = unsafe { PageTableNode::from_raw(decode_table(paddr)) };
                 debug_assert_eq!(node.level(), level - 1);
                 PteState::PageTable(RcuDrop::new(node))
             }
@@ -111,7 +114,7 @@ impl<C: PageTableConfig> PteStateRef<'_, C> {
                 // SAFETY: The caller ensures that the lifetime of the child is
                 // contained by the residing node, and the physical address is
                 // valid since the entry is present.
-                let node = unsafe { PageTableNodeRef::borrow_paddr(paddr) };
+                let node = unsafe { PageTableNodeRef::borrow_paddr(decode_table(paddr)) };
                 debug_assert_eq!(node.level(), level - 1);
                 PteStateRef::PageTable(node)
             }

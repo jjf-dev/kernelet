@@ -209,9 +209,9 @@ void klet_svc_body(struct klet_svc_args *args)                /* runs on the Lin
 	case KLET_SVC_LOG_WRITE:
 		klet_do_out_write(c->inst, &c->inst->log, (const char *)args->a0, args->a1);   /* to the holder's log file, through a ring */
 		break;
-	case KLET_SVC_VM_MAP:
-		args->ret = (u64)klet_do_vm_map(c, args->a0, args->a1, args->a2,
-						(u32)args->a3, args->a4);
+	case KLET_SVC_VM_FLUSH:
+		args->ret =
+			(u64)klet_do_vm_flush(c, args->a0, args->a1, args->a2);
 		break;
 	/* ... every other service ... */
 	}
@@ -219,7 +219,7 @@ void klet_svc_body(struct klet_svc_args *args)                /* runs on the Lin
 }
 ```
 
-For services with more than three arguments, `klet_svc_enter5` fills in the extra fields of the same structure. For example, the fifth argument to [`vm_map`](tenant-memory-on-linux-page-tables.md#the-four-edits) is the sandbox page index.
+The `agent_xfer` service uses `klet_svc_enter5` to pass its fourth argument in the same structure.
 
 The endovisor finds the calling carrier from Linux's `current` task and the hooks pointer in it: `klet_current_carrier()` is `container_of(current->carrier_hooks, struct klet_carrier, hooks)` (given a pointer to a field, `container_of` subtracts the field's offset to get the enclosing structure). No service takes a "which kernelet" argument, so a kernelet cannot claim to be another.
 

@@ -22,7 +22,7 @@
 - [Virtual interrupts](design/virtual-interrupts.md)
 - [Sharing a processor politely](design/sharing-a-processor-politely.md)
 - [Stopping a kernelet](design/stopping-a-kernelet.md)
-- [Tenant memory on Linux's page tables](design/tenant-memory-on-linux-page-tables.md)
+- [Delegating tenant memory to vOSTD](design/tenant-memory-on-linux-page-tables.md)
 - [What vOSTD adds on top](design/what-vostd-adds-on-top.md)
 - [What it costs](design/what-it-costs.md)
 
@@ -31,6 +31,7 @@
     - [2026-10-31 Reduce syscall overhead](design/proposals/2026-10-31-reduce-syscall-overhead.md)
     - [2026-11-08 TypedIO](design/proposals/2026-11-08-typed-io.md)
     - [2026-11-09 FPU state management](design/proposals/2026-11-09-fpu-state-management.md)
+    - [2026-12-24 Delegating user address spaces to Kernelet](design/proposals/2026-12-24-delegating-user-address-spaces.md)
 
 # Endovisor
 

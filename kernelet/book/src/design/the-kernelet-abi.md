@@ -56,10 +56,9 @@ pub struct Services {
     pub user_run: unsafe extern "C" fn() -> !,
     pub vm_create: unsafe extern "C" fn() -> i64,
     // ... vm_destroy, vm_activate
-    pub vm_map: unsafe extern "C" fn(
-        space: u64, va: u64, host_paddr: u64, prot: u32, page_index: u64,
-    ) -> i64,
-    // ... vm_unmap, vm_protect, vm_flush, vm_wait, vm_wake
+    pub test_map_delay: unsafe extern "C" fn(),
+    pub vm_flush: unsafe extern "C" fn(space: u64, va: u64, len: u64) -> i64,
+    // ... vm_wait, vm_wake
     pub kstack_alloc: unsafe extern "C" fn() -> u64,
     pub kstack_free: unsafe extern "C" fn(base: u64),
     pub vcpu_boot: unsafe extern "C" fn(id: u64),
@@ -88,7 +87,7 @@ pub struct EntryTable {
 
 vOSTD is the only crate in the image that can reach the service table, which it keeps private, so only vOSTD can call a service.
 
-Service arguments include space numbers, addresses, lengths and pointers to buffers. To map a page, vOSTD passes both the host physical address and the page's index in the sandbox's grant. The endovisor [checks the pair](tenant-memory-on-linux-page-tables.md#the-four-edits) before installing a mapping.
+Service arguments include space numbers, addresses, lengths and pointers to buffers. The host provides the hardware page table root through the space record. [vOSTD edits its user entries directly](tenant-memory-on-linux-page-tables.md#the-four-edits) and calls `vm_flush` for synchronous invalidation. The `test_map_delay` service delays publication only when the host test hook is enabled.
 
 `user_run` is a jump target. The guest supplies the context in RDI, a continuation address in RSI and a 16-byte aligned stack pointer. The endovisor jumps to the continuation with the original stack pointer, the callee-saved registers restored and a [return reason](into-user-mode-and-back.md) in RAX. The other caller-saved registers may change. A normal C call to this entry is invalid.
 
@@ -149,7 +148,7 @@ A user thread can change access permissions with `WRPKRU` without making a sysca
 The guest context has no field for these permissions, so the endovisor refuses to load when Linux enables them.
 Older endovisors reject the unknown bit at image registration.
 
-Bits 7 and 8 are mandatory. `KLET_BOOT_SYSCALL_FRAME` selects the syscall frame layout. `KLET_BOOT_FIXED_GRANT` requires the [fixed grant](#the-grant-and-the-direct-map), the boot fields that describe it and the five-argument `vm_map` service. Registration returns `ENOEXEC` if either bit is missing.
+Bits 7, 8 and 9 are mandatory. `KLET_BOOT_SYSCALL_FRAME` selects the syscall frame layout. `KLET_BOOT_FIXED_GRANT` requires the [fixed grant](#the-grant-and-the-direct-map) and its boot fields. `KLET_BOOT_DELEGATED_MM` requires the delegated space record, memory counters and service table without per-page mapping calls. Registration returns `ENOEXEC` if any mandatory bit is missing.
 
 The Asterinas image also sets bit 0, `KLET_BOOT_STABLE_TSC`.
 The first carrier's exec requires a calibrated TSC, the host's constant-rate and nonstop TSC features, and a counter that Linux considers stable.

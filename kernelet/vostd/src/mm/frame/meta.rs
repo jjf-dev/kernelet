@@ -122,28 +122,36 @@ pub(super) mod mapping {
     }
 }
 
-/// Returns the host address and the index checked by the endovisor.
-pub(in crate::mm) fn to_host(paddr: Paddr) -> (HostPaddr, usize) {
+/// Returns the host address of a live frame within the grant.
+pub(in crate::mm) fn to_host(paddr: Paddr) -> HostPaddr {
     let grant = grant();
     let slot = get_slot(paddr).expect("mapping outside the data pages");
     let offset = slot
         .page
         .checked_sub(grant.vmemmap)
         .expect("invalid Linux page");
-    assert!(offset.is_multiple_of(grant.page_stride));
-    let pfn = offset / grant.page_stride;
-    (HostPaddr(pfn * PAGE_SIZE), (paddr - grant.base) / PAGE_SIZE)
+    // The usual 64-byte struct page needs only a mask and a shift.
+    // Accept larger and non-power-of-two layouts supplied by Linux too.
+    let stride = grant.page_stride;
+    let pfn = if stride.is_power_of_two() {
+        assert_eq!(offset & (stride - 1), 0);
+        offset >> stride.trailing_zeros()
+    } else {
+        assert!(offset.is_multiple_of(stride));
+        offset / stride
+    };
+    HostPaddr(pfn * PAGE_SIZE)
 }
 
 // The endovisor statically checks offsetof(struct page, __folio_index).
 const BACK_PTR_OFFSET: usize = 32;
 
-/// Recovers a sandbox address from a tracked RAM leaf.
+/// Recovers a sandbox address from a live grant frame.
 ///
 /// # Safety
 ///
 /// The caller must hold the mapping stable or protect the frame with a
-/// read-side guard. Only leaves installed by vm_map have a valid descriptor
+/// read-side guard. Only frames from this grant have a valid descriptor
 /// with a back pointer owned by this sandbox.
 pub(in crate::mm) unsafe fn from_host(host: HostPaddr) -> Paddr {
     let grant = grant();
@@ -161,6 +169,7 @@ pub(in crate::mm) unsafe fn from_host(host: HostPaddr) -> Paddr {
     let slot = get_slot(paddr).expect("leaf maps reserved metadata");
     assert_eq!(slot.page, page, "inconsistent grant links");
     assert!((1..REF_COUNT_MAX).contains(&slot.ref_count.load(Ordering::Acquire)));
+    #[cfg(feature = "track-owner-checks")]
     OWNER_CHECKS.fetch_add(1, Ordering::Relaxed);
     paddr
 }

@@ -1,6 +1,6 @@
 # Carriers
 
-The [carrier patch](carrier-hooks.md) attaches three hooks to a Linux task. This chapter is about those tasks: where they come from, what they inherit, and how the endovisor learns when one dies.
+The [carrier patch](carrier-hooks.md) attaches four hooks to a Linux task. This chapter is about those tasks: where they come from, what they inherit, and how the endovisor learns when one dies.
 
 A **carrier** is a Linux task that carries one of a sandbox's virtual CPUs: it runs the kernelet's code and enters user mode on the kernelet's behalf, and a virtual CPU is one of the processors the kernelet believes it has. Linux schedules carriers like any tasks; it does not know what they carry. A sandbox has a fixed number of them, one per virtual CPU, chosen when it is created, and nothing else of the sandbox is a task: the [holder](the-endovisor-uapi.md#the-holder-runtime), which created the sandbox, is a process of the runtime and runs no kernelet code. What a virtual CPU is in full comes with the kernelet's own scheduler; for now, a sandbox with one virtual CPU, like the hundred-line kernel's, has one carrier.
 

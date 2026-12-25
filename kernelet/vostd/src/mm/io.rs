@@ -3,7 +3,7 @@
 //! Abstractions for reading and writing virtual memory (VM) objects.
 //!
 //! A tenant reader or writer carries a page-table root and a user virtual
-//! address. vOSTD walks the tenant's Linux page table and copies each chunk
+//! address. vOSTD walks the tenant's hardware page table and copies each chunk
 //! through the direct-map alias of its frame.
 //!
 //! The walk and copy share an RCU read section ([`super::rcu`]). A concurrent

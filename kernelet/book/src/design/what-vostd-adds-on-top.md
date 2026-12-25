@@ -1,55 +1,16 @@
 # What vOSTD adds on top
 
-This chapter is about what vOSTD must do for the kernel proper that Linux does not, now that the last chapter has put the tenant's page table in Linux's hands: read the table, copy to and from the tenant's memory, keep track of which frame each entry holds, wait for copies in progress before a frame is freed, lock a range for the kernel proper's cursor, hold the one kind of page Linux cannot represent, dispose of an address space at a moment when sleeping is not allowed, and say when a service may sleep under a guard. Each of these is a few dozen lines. The walk, the copy, the frame count, the grace period and the withheld set are what keep the design sound; the rest keep the kernel proper correct or the host responsive.
+The [delegated mm](tenant-memory-on-linux-page-tables.md) gives vOSTD exclusive software access to the user entries. It still has to coordinate its own cursors, lockless copies and the processor's page walks.
 
 ## Reading the table
 
-The kernel proper asks a cursor what is at an address (`query`), where the next mapped page is (`find_next`), and how many pages an `unmap` removed. vOSTD reads Linux's page table through the [direct map](the-kernelet-abi.md#the-grant-and-the-direct-map). The root in the space's record, every intermediate table and the frame in a present leaf all have host physical addresses (`HostPaddr`). A successful walk requires four dependent loads.
+Each occupied user PML4 slot owns one three-level OSTD page table. An OSTD cursor uses the low 39 bits of the address within that table. The outer `VmSpace` cursor retains the full address for range checks, sparse searches and TLB invalidation. It can cross a 512 GiB boundary without exposing the shared top-level page to the kernel proper.
 
-*Simplified from `vostd/src/mm/page_table.rs`: `read_entry`, `child`, `leaf_of`, `walk`.*
+The same OSTD sources implement the node locks, child counts, cursor operations and x86 entry encoding in both builds. The guest configuration translates the grant address of a table or frame into the host physical address that the processor needs. A lookup checks the reciprocal link from the Linux page descriptor back to the grant metadata before reconstructing a frame handle.
 
-```rust
-fn read_entry(node: HostPaddr, idx: usize) -> u64 {
-    unsafe { core::ptr::read_volatile((host_paddr_to_vaddr(node) as *const u64).add(idx)) }
-}
+Two publishers can race to install the first PUD. Each initializes a zeroed table, then tries to replace the empty PML4 entry atomically. The winner transfers a reference into the entry. The loser drops its candidate and uses the published table. Both hold the shared side of the space's table lock, which keeps a concurrent unmap from detaching their path.
 
-fn child(e: u64) -> Option<HostPaddr> {
-    if e & PRESENT == 0 || e & HUGE != 0 { return None; }
-    Some(HostPaddr((e & ADDR_MASK) as usize))
-}
-
-fn leaf_of(e: u64) -> Option<Leaf> {                      // a present, user-accessible page
-    if e & PRESENT == 0 || e & USER == 0 { return None; }
-    let mut flags = PageFlags::R;
-    if e & WRITE != 0      { flags |= PageFlags::W; }
-    if e & NO_EXECUTE == 0 { flags |= PageFlags::X; }
-    // ... accessed and dirty flags ...
-    Some(Leaf { host_paddr: HostPaddr((e & ADDR_MASK) as usize), flags })
-}
-
-pub(crate) fn walk(root: HostPaddr, va: Vaddr) -> Option<Leaf> {
-    if root.0 == 0 { return None; }
-    let mut node = root;
-    for level in (2..=4).rev() {                          // four levels; vOSTD refuses a five-level host at start
-        node = child(read_entry(node, index(va, level)))?;
-    }
-    leaf_of(read_entry(node, index(va, 1)))
-}
-```
-
-The walk takes no lock, and two facts about Linux make that safe. First, a page the walk reads is never freed under it. Second, Linux writes an entry with a single 64-bit store and clears it with an atomic exchange, so a load never sees half an entry.
-
-Linux frees an area's page-table pages in four cases, and none applies here. (1) When an area is unmapped or moved, which only a system call to Linux does; the tenant's system calls go to the kernel proper, not to Linux. (2) At exec, which never runs in this address space. (3) When khugepaged, Linux's background thread that replaces a last-level table of 4 KiB entries with one 2 MiB *huge* entry, collapses a range, which it refuses for raw-frame-number areas. (4) In `exit_mmap()`, which the endovisor's reference on the address space (the last chapter's second reference) holds off. `zap_vma_ptes()` clears entries but leaves the tables.
-
-The walk need not handle huge entries. The area holds only 4 KiB entries, since `vm_map` inserts one page at a time, so `child` treats a huge entry as absent.
-
-<div class="background">
-
-**Linux: page-table isolation.** To blunt Meltdown, Linux gives each address space a second top-level page for user mode. Whenever it writes a user entry into `mm->pgd`, it writes the same entry into the second page, so both point at the same lower-level tables; below the top level there is one table, the one the last chapter described. In the kernel-mode copy only, Linux sets no-execute on those top-level user entries, so that a return to user mode on the wrong table faults. `mm->pgd` is the kernel-mode copy, and it is the root the endovisor publishes for vOSTD.
-
-</div>
-
-Permissions are taken from the leaf only, never combined down the levels. Linux makes every upper-level user entry readable, writable and user-accessible, so only the leaf restricts anything, with one exception: the no-execute bit on the kernel-mode table's top-level user entries, which vOSTD reads. Combined down the levels, that bit would make every tenant page non-executable. The guest kernel is built without the mitigation, so this case is argued, not tested.
+A user copy uses a shorter walk. It reads each entry atomically under a [copy read guard](#freeing-a-frame-a-copy-may-be-reading). Every upper user entry permits user access, so the leaf determines permissions. A software-valid leaf without read permission cannot supply an address for the copy.
 
 ## Copying to and from the tenant
 
@@ -59,7 +20,7 @@ Permissions are taken from the leaf only, never combined down the levels. Linux 
 
 </div>
 
-Inside Linux, vOSTD may not dereference a tenant address as OSTD does on a machine. On a machine OSTD dereferences the address and lets the fault handler catch a bad one; for example, the hundred-line kernel's `write` handler reads the program's buffer through `vm_space.reader(addr, len)`. vOSTD could open an SMAP window and could list an assembly copy in an exception table, but two deeper obstacles remain. First, the address space the processor is in is not necessarily the one being copied, because a carrier adopts its virtual CPU's space only on the way to user mode. Second, a kernel-mode fault in the area never reaches the kernel proper: the endovisor's fault handler fails it (the last chapter's `-EFAULT`), and Linux then resumes at the instruction's exception-table fixup or, for an instruction with none, oopses the host, so the copy would fail where on a machine the kernel proper's handler would have mapped the page.
+The carrier may still be running with process A's hardware page table after the guest selects process B. A direct load could silently return A's data. A kernel-mode fault would also bypass the guest's user fault callback. vOSTD therefore walks the intended space explicitly for each page of a copy.
 
 To copy from a tenant address, vOSTD walks the page table, adds the direct-map base to the leaf's `HostPaddr`, then adds the offset within the page. This gives a kernel address for the copy. The copy can use this alias without looking up the frame's sandbox address.
 
@@ -103,38 +64,32 @@ The copy is one `rep movsb` in assembly rather than a Rust copy, so that the com
 
 ## Who holds the frame
 
-Each present tenant entry owns one vOSTD reference to its frame. vOSTD keeps the count in the frame's `MetaSlot`, independently of Linux's reference to the backing page. Asterinas relies on this distinction when its copy-on-write handler reuses a frame whose vOSTD count is one.
+Each mapped leaf owns one `UFrame` reference. A cursor can borrow it while the range reservation holds. On removal, vOSTD keeps the reference until both hardware access and guest copies through the old mapping have ended.
 
-For a readable page, `CursorMut::map` lends the backend a `UFrame`. The backend calls `meta::to_host` to obtain the host physical address and the page index for the [endovisor's grant check](tenant-memory-on-linux-page-tables.md#the-four-edits). Only after the service succeeds does `into_raw` transfer the frame's reference to the entry.
+For an aligned 2 MiB unmap the native cursor can detach an entire L1 table with one parent entry update. The table still owns the references to its 512 possible leaves. A partial unmap instead retains up to 64 individual leaves per batch. Removing the last child also unlinks empty ancestors, up to the corresponding PML4 entry.
 
-*Unchanged from `vostd/src/mm/vm_space.rs`: part of `map`.*
-
-```rust
-        space.backend().map(va, &frame, prot);
-        // Only now does the reference pass to the entry.
-        let _ = frame.into_raw();
-        self.core.va += PAGE_SIZE;
+```text
+with the affected range reserved:
+    with exclusive access to the space's table structure:
+        take the next fragment and unlink empty ancestors
+    invalidate the owning mm, including cached walks if a table was removed
+    wait for guest copies that could have observed the old entries
+    release the detached tables and mapping references
 ```
 
-A cursor querying the same address needs a sandbox frame. While the [range lock](#the-range-lock) keeps the mapping stable, `Core::slot` passes the leaf's `HostPaddr` to `meta::from_host`. This conversion requires a live leaf installed by `vm_map`. It locates the Linux page descriptor and reads the [pointer back to the slot](the-kernelet-abi.md#the-grant-and-the-direct-map). It checks the slot's alignment and bounds, verifies that it describes a data page and points back to the same descriptor, and checks for a live reference. The cursor can then borrow the frame at the corresponding `Paddr` with `FrameRef::borrow_paddr`.
+The exclusive lock drains native cursor walks before detachment. The waits run outside it. A whole L1 table shares one TLB invalidation and one guest grace period. Dropping the table still visits its leaves. A frame shared with a child process stays live through the child's reference.
 
-Even when the grant is full, `unmap` must be able to release frames. `unmap_present` saves up to 64 sandbox addresses at a time in a fixed-size array. It skips holes and stops each batch just past the last present page it found. Linux clears the entries and flushes the TLB. After a [grace period](#freeing-a-frame-a-copy-may-be-reading), vOSTD reclaims the reference from each cleared entry and drops it.
+`make -C poc mem-func` exhausts the grant and removes 512 leaves first as a whole table and then in a separate run one page at a time. Both runs recover the lower tables before destroying the space. The per-page run also checks that all three tables remain allocated until the last leaf is gone.
 
-*Unchanged from `vostd/src/mm/vm_space.rs`: part of `unmap_present`.*
+For an entire address space, vOSTD detaches the occupied user PML4 entries into a fixed array. Each entry keeps its subtree alive. The full range reservation makes the space's mapping count stable, so the caller gets the exact number of removed leaves without building a list of frame addresses. One full invalidation and one guest grace period cover the whole array. The host never needs to collect guest frames during Linux unmap.
 
-```rust
-        backend.unmap(start, end - start);
-        super::rcu::synchronize();
-        for &paddr in &frames[..count] {
-            // SAFETY: Each cleared leaf transferred one forgotten UFrame
-            // reference. The host flushed the TLB and prior readers finished.
-            drop(unsafe { UFrame::from_raw(paddr) });
-        }
-```
+## Batching fault-around and fork
 
-This is sound only if Linux never clears an entry of the area on its own initiative, and for this area it does not. The entries are marked special, so Linux finds no page of its own behind them. Every scanner that walks address spaces skips the area by its flags: the multi-generational LRU walk, khugepaged, same-page merging, NUMA balancing, the out-of-memory reaper. Reclaim finds pages to evict through its LRU lists and the entries that map a page through its reverse mapping; the grant's frames are ordinary RAM on no LRU list, and no reverse mapping leads from a frame to this area, so swap-out never sees them. Compaction, which moves pages to make free memory contiguous, does pass over them and skips them as neither on an LRU list nor movable.
+Asterinas uses `query_mapped` to find holes in a fault-around window and `map_batch` to fill selected slots. The exclusive range reservation keeps the occupancy snapshot valid. vOSTD walks to each L1 table once per query window and installs consecutive entries through one native cursor per table.
 
-Memory pressure leaves the area's entries alone: `make -C poc mem-pressure` tries to drive the Linux under test into swap with a host process while a tenant has 512 pages mapped, and afterwards every entry is present with the same frame and the same contents. The log reports how much was swapped; the check does not require it.
+At fork, Asterinas can let the child fault in eligible mappings later. For ranges that require copying, vOSTD collects up to 32 leaves at a time, removes write permission in the parent and installs read-only references in the child. The two spaces never hold each other's node locks. The parent dispatches its accumulated flush and waits for prior copies before the child runs.
+
+When a private write needs a new frame, `replace_page` swaps the leaf with one atomic store. vOSTD invalidates the old translation and waits for readers before releasing the old reference. Other mappings of that frame remain valid.
 
 ## Freeing a frame a copy may be reading
 
@@ -185,49 +140,23 @@ fn unlock_word(&self, idx: usize, exclusive: bool) {
 }
 ```
 
-A contended cursor sleeps rather than spins, because the lock's holder may itself be asleep in Linux inside a `vm_map`. The waiter's whole virtual CPU sleeps with it, which costs no more than spinning on a machine's page-table lock would.
+A cursor can hold its reservation across a sleeping host service. A contending cursor waits through `vm_wait` instead of spinning until the holder runs again.
 
 The slow path is a futex, Linux's "sleep only if this word still holds this value" primitive. It is rebuilt for carriers because Linux's futex keys on a user address in the caller's address space and this word lives in kernel memory. A waiter sets the `WAITERS` bit and calls `vm_wait(space, word, expected)`; the endovisor takes the space's wait-queue lock, reads the word, returns at once if it no longer equals `expected`, and otherwise puts the carrier to sleep, killably. A releasing cursor clears the bit with one atomic read-modify-write and, if it was set and no reader remains, calls `vm_wake`, which wakes every waiter under the same lock.
 
 No wake-up can be lost, by the same argument as for [`vcpu_idle`](tasks-and-virtual-cpus.md#idling): one side marks, then checks; the other changes, then checks the mark; so one of the two always sees the other. Here the mark is the `WAITERS` bit, the check is the read under the lock, and the change is the single read-modify-write on release.
 
-A cursor that waits behind a sleeping lock holder sleeps too, and takes the lock after the release without a single kernelet task switch: `make -C poc mem-conc` has one virtual CPU hold a cursor while its `vm_map` sleeps (a test hook makes it), and the other virtual CPU's cursor on the same region sleeps in `vm_wait` and takes the lock after the release.
+In `make -C poc mem-conc`, the `test_map_delay` hook suspends the holder before publication. The other virtual CPU sleeps in `vm_wait` and takes the lock after release. The test also races publication and removal of two L1 tables under the same PML4 entry.
 
 ## A page without read permission
 
-A page without read permission has **no Linux entry**; vOSTD keeps it in a per-space **withheld set** instead. Such pages are of two kinds: `PROT_NONE` pages, with every permission cleared, and write-only pages, which x86 cannot express because a present entry is always readable. To the kernel proper both are mapped; on a machine OSTD encodes them as valid but not-present entries.
+The x86 OSTD encoding uses bit 7 of a 4 KiB leaf to distinguish a mapped page from an empty slot. The hardware present bit grants read access. Clearing that bit for `PROT_NONE` leaves the frame address, software validity and parent child count intact. Restoring read permission updates the same leaf. A software copy checks read permission before using the physical address.
 
-Linux has no usable encoding for them in this area. On a Linux built with NUMA balancing, Linux periodically makes entries no-access, so that the next touch faults and tells it which processor uses the page. Its fault handler therefore treats every no-access entry in an accessible area as such a marker, even in an area the balancer never scans, and rewrites it with the area's page protection: read and execute here, because the area's `pfn_mkwrite` makes Linux hold write back, plus write if the entry is dirty. A page encoded that way would become readable on its first touch. Without NUMA balancing, as in the guest kernel, the entry is no better: Linux takes it for present and a read fault on it for spurious, so the access faults forever without reaching the area's fault handler.
+<div class="background">
 
-The set is a `BTreeMap` in the kernelet's [heap](the-kernelet-abi.md#frames-and-the-heap). For each address it stores an owned `UFrame` and a `PageProperty`. The range lock orders cursors on the same region. A separate spin lock protects the shared map when cursors work on different regions. A cursor releases the spin lock before calling a service.
+**x86: page attribute table.** Bit 7 also selects a cache attribute. For ordinary write-back memory the endovisor checks that indices 0 and 4 both select write-back before accepting this layout. Linux retains control of the processor's cache settings.
 
-`query` consults the set if the walk finds no leaf. `find_next` compares the next address in the set with the next present leaf and takes the earlier one. `protect_next` moves the reference when read permission changes.
-
-*Unchanged from `vostd/src/mm/vm_space.rs`: part of `protect_next`.*
-
-```rust
-            (true, false) => {
-                let paddr = frame.paddr();
-                space.backend().unmap(va, PAGE_SIZE);
-                // SAFETY: Under the exclusive range lock, the removed PTE
-                // transfers its one UFrame reference to the withheld set.
-                let frame = unsafe { UFrame::from_raw(paddr) };
-                space.withheld.lock().insert(va, (frame, new));
-                WITHHELD_IN.fetch_add(1, Ordering::Relaxed);
-            }
-            (false, true) => {
-                space.backend().map(va, &frame, prot_bits(&new));
-                let (frame, _) = space.withheld.lock().remove(&va).unwrap();
-                let _ = frame.into_raw();
-                WITHHELD_OUT.fetch_add(1, Ordering::Relaxed);
-            }
-```
-
-The first arm removes read permission. The second restores it, keeping the frame in the set until the service has installed the entry. If the page stays readable, the cursor calls `vm_protect` only when the access bits change. If it stays unreadable, the cursor just updates the stored property.
-
-`unmap` removes withheld frames one at a time and drops each outside the spin lock. An earlier copy might still be using a page that just lost read permission. If no batch of present pages has already waited for such readers, `unmap` waits once before dropping the first withheld frame.
-
-A tenant access to a withheld page faults as an absent page does, and the kernel proper's own permission check turns that into a `SIGSEGV` for the program, as on a machine. `make -C poc mem-func` moves 512 pages into the set with `protect_next` clearing all three permissions, as a kernel proper's `mprotect(PROT_NONE)` would, checks that a read of one is refused, moves them back, and reads them all intact with no fault.
+</div>
 
 ## A space that is dropped at the wrong moment
 
@@ -237,29 +166,15 @@ A guest preemption guard alone lets an interrupt change that selection. To check
 
 A helper task to do the work later is not available. A task spawned before the kernel proper calls `inject_scheduler` would make OSTD install its default scheduler, and the injection would then fail. A task spawned afterwards is never run by a kernel proper like Asterinas's, whose scheduler enqueues only its own threads; a kernel proper that did accept it would still schedule it by its own policy, at no moment vOSTD can choose, so a busy higher-priority task could hold the frames and the Linux address space indefinitely.
 
-`VmSpace::new` allocates a node for a per-kernelet **retire list**. `Drop` moves the backend and the withheld set into this node and pushes it onto the list without allocating or calling a service.
+At creation, each space reserves a node for the retire list. Its destructor moves the backend into that node and pushes it onto the list without sleeping or allocating.
 
 The wrappers for sleeping memory services and `vcpu_idle` check the list. A virtual CPU can drain it when virtual interrupts are enabled and it holds no preemption guard or spin lock. Only one virtual CPU drains the list at a time. A sandbox that never reaches such a point keeps its retired spaces, bounded by its address-space pool.
 
-For each retired space, the drain uses the same bounded batches as `unmap`. If there were no present pages, it still waits for readers before releasing the withheld set. It then calls `vm_destroy` to release the host address space.
-
-*Unchanged from `vostd/src/mm/vm_space.rs`: `destroy`.*
-
-```rust
-    fn destroy(mut node: Node) {
-        let backend = node.backend.take().unwrap();
-        if unmap_present(&backend, 0..MAX_USERSPACE_VADDR) == 0 {
-            // No batch waited for readers of the old page table.
-            super::super::rcu::synchronize();
-        }
-        drop(node.withheld);
-        backend.destroy();
-    }
-```
+The drain removes every mapped leaf, including inaccessible ones. If the tree was empty, it still waits for prior readers before calling `vm_destroy`. The host then [revokes the user entries](tenant-memory-on-linux-page-tables.md#releasing-the-space) and releases its reference.
 
 ## The rule about sleeping
 
-Linux may put a carrier to sleep in a memory service while the caller holds a guest spin lock or preemption guard. For example, a TCP copy can touch a cold user page while holding its socket locks. vOSTD leaves the page-table read section, checks that the address space is active and calls the guest fault handler. The handler can install the page through `vm_map`, and the ordinary TCP copy resumes. Asterinas still honors an explicit request to disable fault handling.
+A guest fault handler can update a leaf locally. Creating or destroying an address space and waiting for a contended range can still put the carrier to sleep in Linux.
 
 A guest guard leaves Linux's preemption state unchanged, so Linux can sleep in the service under its usual rules. Throughout a host sleep the guest keeps its guards and resumes the same task on the same virtual CPU. Other virtual CPUs can wait longer for a lock, and pending virtual interrupts can be delayed while the carrier sleeps. The guest scheduler's atomic-mode checks still apply to attempts to block or switch guest tasks.
 
@@ -269,6 +184,6 @@ Sleeping memory services require virtual interrupts to be enabled. This conditio
 
 <div class="recap">
 
-**Recap.** vOSTD reads Linux's page table through the direct map with a four-level walk that needs no lock, because the endovisor's reference keeps the table alive and Linux writes entries with single stores. Copies walk to the frame and go through its direct-map alias with an opaque `rep movsb`, inside an RCU read section, and `unmap` waits a grace period before it frees a frame. vOSTD counts the Linux entry as holding the frame's reference. A cursor takes a striped range lock whose waiters sleep in Linux through `vm_wait` and `vm_wake`. Pages without read permission live in a withheld set, not in the table. A dropped space goes on a retire list and is destroyed at the next point where sleeping is allowed. With virtual interrupts enabled, the host may sleep in a memory service while the guest retains a spin lock or preemption guard.
+**Recap.** Native OSTD nodes and cursors own the user mappings. Range reservations serialize conflicting operations, and a short table lock protects changes to the tree. Removed frames become reusable only after Linux has invalidated stale translations and guest copies have finished.
 
 </div>

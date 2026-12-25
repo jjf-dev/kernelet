@@ -12,7 +12,8 @@ use crate::{
         HasPaddr, Vaddr, nr_subpage_per_huge, paddr_to_vaddr,
         page_table::{
             PageTable, PageTableConfig, PageTableGuard, PageTableNodeRef, PagingConstsTrait,
-            PagingLevel, PteScalar, PteStateRef, PteTrait, load_pte, page_size, pte_index,
+            PagingLevel, PteScalar, PteStateRef, PteTrait, decode_table, load_pte, page_size,
+            pte_index,
         },
     },
     task::atomic_mode::InAtomicMode,
@@ -120,7 +121,8 @@ fn try_traverse_and_lock_subtree_root<'rcu, C: PageTableConfig>(
             }
             PteScalar::Absent => {}
             PteScalar::PageTable(child_pt_addr, _) => {
-                cur_pt_addr = child_pt_addr;
+                // SAFETY: The read guard protects the child of this live table.
+                cur_pt_addr = unsafe { decode_table(child_pt_addr) };
                 cur_node_guard = None;
                 continue;
             }

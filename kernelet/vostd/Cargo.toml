@@ -15,15 +15,18 @@ name = "ostd"
 path = "src/lib.rs"
 
 [features]
+track-owner-checks = []
 require-stable-tsc = []
 track-idle-calls = []
 test-syscall-frame = []
 
 [dependencies]
+align_ext.workspace = true
 gimli = { version = "0.28", default-features = false, features = ["read-core"] }
 unwinding = { version = "0.2.11", default-features = false, features = ["hide-trace", "panic", "personality", "unwinder", "fde-static"] }
 bitflags = "2"
 ostd-pod = { path = "../../ostd/libs/ostd-pod" }
+zerocopy = { version = "0.8.34", features = ["derive"] }
 inherit-methods-macro = { git = "https://github.com/asterinas/inherit-methods-macro", rev = "98f7e3e", version = "0.1.0" }
 log = "0.4"
 spin = "0.9.4"

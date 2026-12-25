@@ -4,11 +4,11 @@ Left alone, Linux answers a tenant's system calls itself. A kernelet's user prog
 
 So the design needs a way to **hand a system call to a kernelet before Linux handles it**. It also needs, for reasons this chapter builds up to, a way to **run kernelet code just before one of its tasks enters user mode**, whatever brought the task into the kernel. A third case arises when an interrupt hits the guest kernel itself. Linux must be able to schedule another task even if the guest never returns to user mode.
 
-To Linux, a carrier is a task with one new field: a pointer to its **carrier event hooks**, a table of three functions. A **carrier** is a Linux task that carries one of a sandbox's virtual CPUs: it runs the kernelet's code and enters user mode for it (see [the introductory word table](../introduction/why-a-kernel-of-your-own.md#the-words) and [how the runtime creates a carrier](the-endovisor-uapi.md#the-holder-runtime)).
+To Linux, a carrier is a task with one new field: a pointer to its **carrier event hooks**, a table of four functions. A **carrier** is a Linux task that carries one of a sandbox's virtual CPUs: it runs the kernelet's code and enters user mode for it (see [the introductory word table](../introduction/why-a-kernel-of-your-own.md#the-words) and [how the runtime creates a carrier](the-endovisor-uapi.md#the-holder-runtime)).
 
-The endovisor implements all three hooks.
+The endovisor implements all four hooks.
 It embeds the table in the carrier record and finds the record from the table's address when Linux calls a hook.
-The syscall and resume hooks concern user mode. The [guest return check](../endovisor/carrier-scheduling.md#our-approach-add-a-scheduling-point-on-interrupt-return)
+The syscall, user fault and resume hooks concern user mode. The [guest return check](../endovisor/carrier-scheduling.md#our-approach-add-a-scheduling-point-on-interrupt-return)
 covers a different case, when a physical interrupt returns directly to guest kernel code.
 
 ## Where Linux can be hooked
@@ -65,13 +65,16 @@ flowchart TB
 
 ## The patch, hunk by hunk
 
-**A table of hooks and a pointer per task.** A new header defines the table, three function pointers, and `struct task_struct` gains a pointer to one. A task with a null pointer skips all three carrier callbacks. Linux handles its native rseq requests independently of these hooks.
+**A table of hooks and a pointer per task.** The header defines four function pointers. Each `task_struct` points to its table or stores a null pointer to skip the callbacks. Linux handles its native rseq requests independently of these hooks.
 
 *Simplified from the Linux patches in `linux/patches/` — `carrier_event_hooks`.*
 
 ```c
 /* include/linux/kernelet.h (new) */
 struct carrier_event_hooks {
+	// Record a delegated user fault for the resume hook.
+	bool (*on_user_fault)(unsigned long address, unsigned long error_code);
+
 	/* Called on syscall entry, after any seccomp checks, for a system call
 	 * issued by a carrier's user mode; regs hold the number and the
 	 * arguments. Returns true if the kernelet serviced the call: regs then
@@ -154,11 +157,11 @@ The hook runs before signal delivery so that the kernelet can take a tenant's ex
 
 **The interrupt return hook.** After the outermost hardware interrupt, `irqentry_exit()` in `kernel/entry/common.c` calls `on_kernel_return` with local interrupts disabled when the interrupted frame had interrupts enabled and the preemption count is zero. The hook cannot sleep. It returns `KERNELET_IRQ_HOST` for an ordinary Linux frame or after redirecting a terminating carrier to its exit stub. For a guest frame it uses Linux's `deny_mask` to identify work that prevents a time slice extension. If a reschedule remains pending, the hook retires any grant and returns `KERNELET_IRQ_SCHEDULE`. Linux calls `preempt_schedule_irq()` and checks the frame again, even if it selected the same carrier. Otherwise `KERNELET_IRQ_RESUME` resumes guest execution. See [carrier scheduling](../endovisor/carrier-scheduling.md) for the eligibility and handback rules.
 
-**The hooks are inherited.** Nothing in the patch copies the pointer into child tasks, and nothing needs to: Linux creates a task by copying the parent's whole `task_struct` ([`dup_task_struct()`](https://elixir.bootlin.com/linux/v6.12/source/kernel/fork.c#L1101)), the new field included, and the syscall-work bits are inherited the same way. A child of a carrier therefore has the hooks before it executes its first instruction, and there is no moment at which it could make a system call that Linux would answer. A carrier never forks through Linux, since the kernelet answers its system calls, so a child that shared its parent's record never arises. This is the difference between a field Linux does not know about, which it copies, and a setting Linux knows about, such as Syscall User Dispatch, which it deliberately resets at `fork` and `exec`.
+**The user fault hook.** The x86 fault path offers a [delegated user fault](tenant-memory-on-linux-page-tables.md#faults) to `on_user_fault` before looking up a VMA. The endovisor records it for the resume hook. Tenant forks create guest tasks. Linux rejects `copy_mm` on a delegated mm, including attempts to share the address space.
 
-**Two helper functions.** `kernel/fork.c` gains two functions that the endovisor cannot write itself because everything they touch is private to the core kernel: `kernelet_mm_alloc()`, which creates an empty address space with a chosen owner, and `kernelet_switch_mm()`, which makes the calling task run in a different address space. Both belong to tenant memory, built on Linux's page tables later in the book; they are mentioned here only so that the patch's contents are complete.
+**Address-space helpers.** `kernelet_mm_alloc` creates an empty address space with a chosen owner. `kernelet_switch_mm` makes the calling task run in a different address space. The [memory chapter](tenant-memory-on-linux-page-tables.md) describes how Linux maintains the two page table roots.
 
-**Six exports.** Functions the endovisor needs that Linux does not already export to modules, each one `EXPORT_SYMBOL_GPL` line. `flush_tlb_mm_range` is for `vm_flush`, the flush of a tenant's address space. Four are for the [image loader](the-kernelet-abi.md): `set_memory_rox`, which makes shared code mappings read-only and executable; `set_memory_ro`, which makes shared data mappings read-only; `set_memory_rw`, which restores backing-page writability before the pages are freed; and `modules_disabled`, the setting by which an operator forbids module loading, which registering an image checks as `init_module` does. `kernel_clone` is exported too; nothing in the endovisor calls it.
+**Additional exports.** The endovisor checks `kernelet_delegation_supported` before accepting images and calls `flush_tlb_mm_range` for synchronous invalidation. The [image loader](the-kernelet-abi.md) uses `set_memory_rox`, `set_memory_ro`, `set_memory_rw` and `modules_disabled`. Linux still exports `kernel_clone` for the earlier carrier implementation.
 
 **A configuration option.** `CONFIG_KERNELET` enables the carrier hooks on x86-64 with generic entry and preemption support. It selects `CONFIG_PREEMPT_NOTIFIERS` so the endovisor can track actual carrier switches. The supplied kernel also enables the rseq extension timer.
 
@@ -170,6 +173,6 @@ The carrier hooks leave task selection to Linux. An ordinary task has a null `ca
 
 <div class="recap">
 
-**Recap.** Linux calls `on_syscall` after seccomp and `on_resume` before returning to user mode with pending work. The third hook, `on_kernel_return`, checks for termination, scheduling and virtual interrupts before resuming guest kernel code. A child inherits the table pointer when Linux copies the task structure.
+**Recap.** Linux calls `on_syscall` after seccomp and `on_resume` before returning to user mode with pending work. `on_kernel_return` checks for termination, scheduling and virtual interrupts before resuming guest kernel code. `on_user_fault` records a tenant page fault for delivery through `on_resume`.
 
 </div>

@@ -1,0 +1,324 @@
+x86: delegate user mappings while keeping Linux software walks empty
+
+Bind a private hardware page table root to a fresh carrier mm. Keep
+kernel mappings synchronized through pgd_list and retain the binding
+until pgd_free. Route user faults before VMA lookup and exclude direct
+diagnostic walks from delegated user tables.
+
+--- a/arch/x86/include/asm/mmu.h
++++ b/arch/x86/include/asm/mmu.h
+@@ -28,6 +28,10 @@
+ 	 * be reused, and zero is not a valid ctx_id.
+ 	 */
+ 	u64 ctx_id;
++#ifdef CONFIG_KERNELET
++	// Set once before publication. Only CR3 uses this page table root.
++	void *delegated_root;
++#endif
+ 
+ 	/*
+ 	 * Any code that needs to do any sort of TLB flushing for this
+--- a/arch/x86/mm/fault.c
++++ b/arch/x86/mm/fault.c
+@@ -17,6 +17,8 @@
+ #include <linux/uaccess.h>		/* faulthandler_disabled()	*/
+ #include <linux/efi.h>			/* efi_crash_gracefully_on_page_fault()*/
+ #include <linux/mm_types.h>
++#include <linux/kernelet.h>
++#include <linux/memcontrol.h>
+ #include <linux/mm.h>			/* find_and_lock_vma() */
+ #include <linux/vmalloc.h>
+ 
+@@ -340,6 +342,13 @@
+ "******* Disabling USB legacy in the BIOS may also help.\n";
+ #endif
+ 
++/* Diagnostics may run during a switch, or on a borrowed active_mm. */
++static bool skip_user_walk(unsigned long addr, pgd_t *root)
++{
++	return IS_ENABLED(CONFIG_KERNELET) && addr < TASK_SIZE_MAX + PAGE_SIZE &&
++	       (!current->mm || root != current->mm->pgd);
++}
++
+ static int bad_address(void *p)
+ {
+ 	unsigned long dummy;
+@@ -356,6 +365,8 @@
+ 	pmd_t *pmd;
+ 	pte_t *pte;
+ 
++	if (skip_user_walk(address, base))
++		return;
+ 	if (bad_address(pgd))
+ 		goto bad;
+ 
+@@ -518,6 +529,8 @@
+ 		pte_t *pte;
+ 
+ 		pgd = __va(read_cr3_pa());
++		if (skip_user_walk(address, pgd))
++			goto skip_instruction_lookup;
+ 		pgd += pgd_index(address);
+ 
+ 		pte = lookup_address_in_pgd_attr(pgd, address, &level, &nx, &rw);
+@@ -532,6 +545,7 @@
+ 				from_kuid(&init_user_ns, current_uid()));
+ 	}
+ 
++skip_instruction_lookup:
+ 	if (address < PAGE_SIZE && !user_mode(regs))
+ 		pr_alert("BUG: kernel NULL pointer dereference, address: %px\n",
+ 			(void *)address);
+@@ -1324,6 +1338,27 @@
+ 	if (!(flags & FAULT_FLAG_USER))
+ 		goto lock_mmap;
+ 
++#ifdef CONFIG_KERNELET
++	// Delegated user faults have no VMA. Leave kernel uaccess to the
++	// normal exception-table recovery path above and below this hook.
++	if (unlikely(mm->context.delegated_root)) {
++		const struct carrier_event_hooks *hooks = current->carrier_hooks;
++
++		if (!hooks || !hooks->on_user_fault ||
++		    read_cr3_pa() != __pa(mm->context.delegated_root) ||
++		    !hooks->on_user_fault(address, error_code)) {
++			force_sig(SIGKILL);
++			return;
++		}
++		// A delegated fault bypasses handle_mm_fault and its accounting.
++		count_vm_event(PGFAULT);
++		count_memcg_event_mm(mm, PGFAULT);
++		current->min_flt++;
++		perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS_MIN, 1, regs, address);
++		return;
++	}
++#endif
++
+ 	vma = lock_vma_under_rcu(mm, address);
+ 	if (!vma)
+ 		goto lock_mmap;
+--- a/arch/x86/mm/pgtable.c
++++ b/arch/x86/mm/pgtable.c
+@@ -1,5 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ #include <linux/mm.h>
++#include <linux/kernelet.h>
++#include <asm/hypervisor.h>
+ #include <linux/gfp.h>
+ #include <linux/hugetlb.h>
+ #include <asm/pgalloc.h>
+@@ -373,8 +375,51 @@
+ 	return NULL;
+ }
+ 
++#ifdef CONFIG_KERNELET
++bool kernelet_delegation_supported(void)
++{
++	return !pgtable_l5_enabled() && !boot_cpu_has(X86_FEATURE_PTI) &&
++	       boot_cpu_has(X86_FEATURE_NX) && !sme_me_mask &&
++	       !hypervisor_is_type(X86_HYPER_MS_HYPERV) &&
++	       !hypervisor_is_type(X86_HYPER_XEN_PV);
++}
++EXPORT_SYMBOL_GPL(kernelet_delegation_supported);
++
++// Called only on a fresh mm, before its first adoption.
++int kernelet_init_pgd(struct mm_struct *mm)
++{
++	pgd_t *pgd;
++
++	if (!kernelet_delegation_supported())
++		return -EOPNOTSUPP;
++
++	pgd = _pgd_alloc(mm);
++	if (!pgd)
++		return -ENOMEM;
++
++	// Register both page table roots for kernel mapping updates.
++	spin_lock(&pgd_lock);
++	pgd_ctor(mm, pgd);
++	spin_unlock(&pgd_lock);
++	mm_set_cpus_allowed(mm, cpu_possible_mask);
++	mm->context.delegated_root = pgd;
++	return 0;
++}
++#endif
++
+ void pgd_free(struct mm_struct *mm, pgd_t *pgd)
+ {
++#ifdef CONFIG_KERNELET
++	pgd_t *hw = mm->context.delegated_root;
++
++	if (hw) {
++		// No guest links may survive the final mm reference.
++		WARN_ON_ONCE(memchr_inv(hw, 0, PAGE_SIZE / 2));
++		WARN_ON_ONCE(memchr_inv(pgd, 0, PAGE_SIZE / 2));
++		pgd_dtor(hw);
++		_pgd_free(mm, hw);
++	}
++#endif
+ 	pgd_mop_up_pmds(mm, pgd);
+ 	pgd_dtor(pgd);
+ 	paravirt_pgd_free(mm, pgd);
+--- a/arch/x86/mm/tlb.c
++++ b/arch/x86/mm/tlb.c
+@@ -559,6 +559,15 @@
+ 
+ 	__set_bit(kern_pcid(asid),
+ 		  (unsigned long *)this_cpu_ptr(&cpu_tlbstate.user_pcid_flush_mask));
++}
++
++static inline pgd_t *mm_hw_pgd(struct mm_struct *mm)
++{
++#ifdef CONFIG_KERNELET
++	if (unlikely(mm->context.delegated_root))
++		return mm->context.delegated_root;
++#endif
++	return mm->pgd;
+ }
+ 
+ static void load_new_mm_cr3(pgd_t *pgdir, u16 new_asid, unsigned long lam,
+@@ -805,7 +814,7 @@
+ 	 * isn't free.
+ 	 */
+ #ifdef CONFIG_DEBUG_VM
+-	if (WARN_ON_ONCE(__read_cr3() != build_cr3(prev->pgd, prev_asid,
++	if (WARN_ON_ONCE(__read_cr3() != build_cr3(mm_hw_pgd(prev), prev_asid,
+ 						   tlbstate_lam_cr3_mask()))) {
+ 		/*
+ 		 * If we were to BUG here, we'd be very likely to kill
+@@ -927,12 +936,12 @@
+ 		VM_WARN_ON_ONCE(is_global_asid(ns.asid));
+ 		this_cpu_write(cpu_tlbstate.ctxs[ns.asid].ctx_id, next->context.ctx_id);
+ 		this_cpu_write(cpu_tlbstate.ctxs[ns.asid].tlb_gen, next_tlb_gen);
+-		load_new_mm_cr3(next->pgd, ns.asid, new_lam, true);
++		load_new_mm_cr3(mm_hw_pgd(next), ns.asid, new_lam, true);
+ 
+ 		trace_tlb_flush(TLB_FLUSH_ON_TASK_SWITCH, TLB_FLUSH_ALL);
+ 	} else {
+ 		/* The new ASID is already up to date. */
+-		load_new_mm_cr3(next->pgd, ns.asid, new_lam, false);
++		load_new_mm_cr3(mm_hw_pgd(next), ns.asid, new_lam, false);
+ 
+ 		trace_tlb_flush(TLB_FLUSH_ON_TASK_SWITCH, 0);
+ 	}
+@@ -1064,7 +1073,7 @@
+ 	unsigned long cr3 = __read_cr3();
+ 
+ 	/* Assert that CR3 already references the right mm. */
+-	WARN_ON((cr3 & CR3_ADDR_MASK) != __pa(mm->pgd));
++	WARN_ON((cr3 & CR3_ADDR_MASK) != __pa(mm_hw_pgd(mm)));
+ 
+ 	/* LAM expected to be disabled */
+ 	WARN_ON(cr3 & (X86_CR3_LAM_U48 | X86_CR3_LAM_U57));
+@@ -1079,7 +1088,7 @@
+ 		!(cr4_read_shadow() & X86_CR4_PCIDE));
+ 
+ 	/* Disable LAM, force ASID 0 and force a TLB flush. */
+-	write_cr3(build_cr3(mm->pgd, 0, 0));
++	write_cr3(build_cr3(mm_hw_pgd(mm), 0, 0));
+ 
+ 	/* Reinitialize tlbstate. */
+ 	this_cpu_write(cpu_tlbstate.last_user_mm_spec, LAST_USER_MM_INIT);
+@@ -1555,7 +1564,7 @@
+ unsigned long __get_current_cr3_fast(void)
+ {
+ 	unsigned long cr3 =
+-		build_cr3(this_cpu_read(cpu_tlbstate.loaded_mm)->pgd,
++		build_cr3(mm_hw_pgd(this_cpu_read(cpu_tlbstate.loaded_mm)),
+ 			  this_cpu_read(cpu_tlbstate.loaded_mm_asid),
+ 			  tlbstate_lam_cr3_mask());
+ 
+@@ -1755,7 +1764,7 @@
+ 
+ 	/*
+ 	 * The condition we want to check is
+-	 * current_mm->pgd == __va(read_cr3_pa()).  This may be slow, though,
++	 * mm_hw_pgd(current_mm) == __va(read_cr3_pa()).  This may be slow, though,
+ 	 * if we're running in a VM with shadow paging, and nmi_uaccess_okay()
+ 	 * is supposed to be reasonably fast.
+ 	 *
+@@ -1766,7 +1775,7 @@
+ 	if (loaded_mm != current_mm)
+ 		return false;
+ 
+-	VM_WARN_ON_ONCE(__pa(current_mm->pgd) != read_cr3_pa());
++	VM_WARN_ON_ONCE(__pa(mm_hw_pgd(current_mm)) != read_cr3_pa());
+ 
+ 	return true;
+ }
+--- a/include/linux/kernelet.h
++++ b/include/linux/kernelet.h
+@@ -25,6 +25,9 @@
+ };
+ 
+ struct carrier_event_hooks {
++	// Record a user page fault for the resume hook. False stops the carrier.
++	bool (*on_user_fault)(unsigned long address, unsigned long error_code);
++
+ 	/*
+ 	 * Called on syscall entry, after any seccomp checks, for a system call
+ 	 * issued by a carrier's user mode; regs hold the number and the
+@@ -74,6 +77,8 @@
+  * returns the mm the task was in, whose reference the caller must drop.
+  */
+ struct mm_struct;
++bool kernelet_delegation_supported(void);
++int kernelet_init_pgd(struct mm_struct *mm);
+ struct mm_struct *kernelet_switch_mm(struct mm_struct *mm);
+ 
+ /*
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -1137,6 +1137,10 @@
+ 	WRITE_ONCE(mm->owner, owner);
+ #endif
+ 	lru_gen_add_mm(mm);
++	if (kernelet_init_pgd(mm)) {
++		mmput(mm);
++		return NULL;
++	}
+ 	return mm;
+ }
+ EXPORT_SYMBOL_GPL(kernelet_mm_alloc);
+@@ -1602,6 +1606,11 @@
+ 	oldmm = current->mm;
+ 	if (!oldmm)
+ 		return 0;
++
++#ifdef CONFIG_KERNELET
++	if (unlikely(oldmm->context.delegated_root))
++		return -EPERM;
++#endif
+ 
+ 	if (clone_flags & CLONE_VM) {
+ 		mmget(oldmm);
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -6440,7 +6440,13 @@
+  */
+ int __pud_alloc(struct mm_struct *mm, p4d_t *p4d, unsigned long address)
+ {
+-	pud_t *new = pud_alloc_one(mm, address);
++	pud_t *new;
++
++#ifdef CONFIG_KERNELET
++	if (unlikely(mm->context.delegated_root && address < TASK_SIZE_MAX + PAGE_SIZE))
++		return -ENOMEM;
++#endif
++	new = pud_alloc_one(mm, address);
+ 	if (!new)
+ 		return -ENOMEM;
+ 
+--- a/mm/vma_init.c
++++ b/mm/vma_init.c
+@@ -28,6 +28,10 @@
+ {
+ 	struct vm_area_struct *vma;
+ 
++#ifdef CONFIG_KERNELET
++	if (unlikely(mm && mm->context.delegated_root))
++		return NULL;
++#endif
+ 	vma = kmem_cache_alloc(vm_area_cachep, GFP_KERNEL);
+ 	if (!vma)
+ 		return NULL;

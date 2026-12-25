@@ -2150,6 +2150,7 @@ checksum = "af8ca9a5d4debca0633e697c88269395493cebf2e10db21ca2dbde37c1356452"
 name = "vostd"
 version = "0.1.0"
 dependencies = [
+ "align_ext",
  "bitflags 2.13.0",
  "bitvec",
  "gimli 0.28.1",
@@ -2160,6 +2161,7 @@ dependencies = [
  "smallvec",
  "spin",
  "unwinding",
+ "zerocopy",
 ]
 
 [[package]]

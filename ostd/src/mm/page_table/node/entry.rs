@@ -63,14 +63,14 @@ impl<'a, 'rcu, C: PageTableConfig> Entry<'a, 'rcu, C> {
             return;
         }
 
-        self.pte = C::E::from_repr(&PteScalar::Mapped(pa, new_prop), level);
+        let new = C::E::from_repr(&PteScalar::Mapped(pa, new_prop), level);
 
         // SAFETY:
         //  1. The index is within the bounds.
         //  2. We replace the PTE with a new one, which differs only in
         //     `PageProperty`, so it's in `C` and at the correct paging level.
         //  3. The child is still owned by the page table node.
-        unsafe { self.node.write_pte(self.idx, self.pte) };
+        self.pte = unsafe { self.node.update_leaf(self.idx, self.pte, new) };
     }
 
     /// Replaces the entry with a new child.
