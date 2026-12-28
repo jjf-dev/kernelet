@@ -31,7 +31,7 @@ pub use self::{
     page_prop::{CachePolicy, PageFlags, PageProperty},
     vm_space::{Cursor, CursorMut, VmQueriedItem, VmSpace},
 };
-use crate::arch::mm::{PagingConsts, memcpy_from_kernel};
+use crate::arch::mm::{__memcpy_fallible as memcpy_from_kernel, PagingConsts};
 
 /// Virtual addresses.
 pub type Vaddr = usize;

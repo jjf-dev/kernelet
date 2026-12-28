@@ -47,9 +47,14 @@ vOSTD executes the access at the tenant virtual address, so the processor checks
 vOSTD uses scalar instructions for single-byte fills and short whole-word copies when no word crosses a page boundary.
 It records each faulting load and store in OSTD's exception table and counts a word only after its store completes.
 Other copies and fills, atomic loads and compare-and-exchanges use OSTD's x86 routines.
-The source type determines whether a copy can read tenant memory.
-vOSTD emits `LFENCE` before the direct call for a fallible source, an atomic load, or a compare-and-exchange.
-Copies from an infallible kernel source and fills only write tenant memory and use a three-byte no-op in its place.
+
+A buffered write can copy one page at a time.
+An `LFENCE` before every copy would restrict the processor's ability to overlap work across pages.
+The [threat model](../introduction/threat-model.md#limits-of-the-model-and-the-prototype) excludes speculative side channels, so vOSTD omits this barrier even when the copy reads tenant memory.
+The address range checks and SMAP permissions still apply.
+
+Atomic loads and compare-and-exchanges retain an `LFENCE` before the direct call.
+Copies and fills use a three-byte no-op in the same slot.
 At each call site, `user_access!` reserves two three-byte SMAP slots around this instruction and the direct call.
 It emits a signed offset from the corresponding record in `.klet_smap` to the first slot.
 The distance stays constant across sandbox mappings.

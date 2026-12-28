@@ -33,11 +33,11 @@ pub(crate) fn is_current_space(id: u64) -> bool {
     vcpu::try_vrec().map_or(0, |rec| rec.space.load(Ordering::Relaxed)) == id
 }
 
-// Keep the SMAP slots at fixed offsets. Only accesses that may load from
-// user memory need the speculation barrier after STAC.
+// Keep the SMAP slots at fixed offsets. Copies and fills use a three-byte
+// NOP in the slot where atomic accesses keep their speculation barrier.
 macro_rules! user_access {
-    (@barrier read) => { "lfence" };
-    (@barrier write_only) => { "nop dword ptr [rax]" };
+    (@barrier atomic) => { "lfence" };
+    (@barrier plain) => { "nop dword ptr [rax]" };
     ($access:ident, $target:path, $($args:tt)*) => {{
         let result;
         asm!(
@@ -143,16 +143,7 @@ unsafe extern "C" fn fill_user(dst: *mut u8, value: u8, len: usize) -> usize {
 #[inline]
 pub(crate) unsafe fn __memcpy_fallible(dst: *mut u8, src: *const u8, len: usize) -> usize {
     // SAFETY: The caller guarantees both ranges for the copy.
-    unsafe { user_access!(read, copy_user, in("rdi") dst, in("rsi") src, in("rdx") len,) }
-}
-
-/// # Safety
-/// The source must be readable kernel memory. The destination must be
-/// writable or lie in user space.
-#[inline]
-pub(crate) unsafe fn memcpy_from_kernel(dst: *mut u8, src: *const u8, len: usize) -> usize {
-    // SAFETY: The caller guarantees a kernel source and a valid destination range.
-    unsafe { user_access!(write_only, copy_user, in("rdi") dst, in("rsi") src, in("rdx") len,) }
+    unsafe { user_access!(plain, copy_user, in("rdi") dst, in("rsi") src, in("rdx") len,) }
 }
 
 /// # Safety
@@ -160,7 +151,7 @@ pub(crate) unsafe fn memcpy_from_kernel(dst: *mut u8, src: *const u8, len: usize
 #[inline]
 pub(crate) unsafe fn __memset_fallible(dst: *mut u8, value: u8, len: usize) -> usize {
     // SAFETY: The caller guarantees the destination range.
-    unsafe { user_access!(write_only, fill_user, in("rdi") dst, in("sil") value, in("rdx") len,) }
+    unsafe { user_access!(plain, fill_user, in("rdi") dst, in("sil") value, in("rdx") len,) }
 }
 
 /// # Safety
@@ -168,7 +159,7 @@ pub(crate) unsafe fn __memset_fallible(dst: *mut u8, value: u8, len: usize) -> u
 #[inline]
 pub(crate) unsafe fn __atomic_load_fallible(ptr: *const u32) -> u64 {
     // SAFETY: The caller guarantees an aligned word for the load.
-    unsafe { user_access!(read, native::__atomic_load_fallible, in("rdi") ptr,) }
+    unsafe { user_access!(atomic, native::__atomic_load_fallible, in("rdi") ptr,) }
 }
 
 /// # Safety
@@ -177,6 +168,6 @@ pub(crate) unsafe fn __atomic_load_fallible(ptr: *const u32) -> u64 {
 pub(crate) unsafe fn __atomic_cmpxchg_fallible(ptr: *mut u32, old: u32, new: u32) -> u64 {
     // SAFETY: The caller guarantees an aligned word for compare-exchange.
     unsafe {
-        user_access!(read, native::__atomic_cmpxchg_fallible, in("rdi") ptr, in("esi") old, in("edx") new,)
+        user_access!(atomic, native::__atomic_cmpxchg_fallible, in("rdi") ptr, in("esi") old, in("edx") new,)
     }
 }
